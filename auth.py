@@ -10,22 +10,35 @@ CLIENT_ID = st.secrets["DHAN_CLIENT_ID"]
 PIN = st.secrets["DHAN_PIN"]
 TOTP_SECRET = st.secrets["DHAN_TOTP_SECRET"]
 
-# In-memory cache so the token survives Streamlit reruns & fragments
+
 @st.cache_resource
 def _token_cache() -> dict:
-    return {"access_token": None, "expires_at": None, "last_attempt": None}
+    return {
+        "access_token": None,
+        "expires_at": None,
+        "last_attempt": None,
+        "last_error": None,
+    }
 
 
 def generate_new_token() -> dict:
     cache = _token_cache()
     now = datetime.now()
 
-    # Dhan rate limit: token can only be generated once every 2 minutes
-    if cache["last_attempt"] and (now - cache["last_attempt"]) < timedelta(minutes=2, seconds=5):
-        if cache["access_token"]:
+    # If a valid token exists in cache, never hit Dhan auth endpoint
+    if cache["access_token"] and cache["expires_at"]:
+        if datetime.fromisoformat(cache["expires_at"]) > now:
             return cache
-        wait_sec = int(125 - (now - cache["last_attempt"]).total_seconds())
-        raise RuntimeError(f"Dhan cooldown active. Please wait {wait_sec} seconds and refresh.")
+
+    # Cooldown guard: only wait if we recently hit Dhan's auth API
+    if cache["last_attempt"]:
+        elapsed = (now - cache["last_attempt"]).total_seconds()
+        if elapsed < 125:
+            wait_sec = max(1, int(125 - elapsed))
+            raise RuntimeError(
+                f"Dhan cooldown active ({wait_sec}s left). "
+                "Do NOT refresh—wait until the timer ends, or paste a token into Streamlit Secrets as DHAN_ACCESS_TOKEN."
+            )
 
     cache["last_attempt"] = now
 
@@ -42,6 +55,7 @@ def generate_new_token() -> dict:
 
     access_token = data.get("accessToken")
     if not access_token:
+        cache["last_error"] = str(data)
         raise RuntimeError(f"Token generation failed: {data}")
 
     payload = {
@@ -50,6 +64,7 @@ def generate_new_token() -> dict:
     }
     cache["access_token"] = payload["access_token"]
     cache["expires_at"] = payload["expires_at"]
+    cache["last_error"] = None
     try:
         TOKEN_FILE.write_text(json.dumps(payload, indent=2))
     except Exception:
@@ -58,6 +73,11 @@ def generate_new_token() -> dict:
 
 
 def get_valid_token(force_refresh: bool = False) -> str:
+    # 1. Manual override via Streamlit Secrets (instant, zero cooldown)
+    manual_token = st.secrets.get("DHAN_ACCESS_TOKEN")
+    if manual_token and not force_refresh:
+        return manual_token
+
     cache = _token_cache()
     now = datetime.now()
 
