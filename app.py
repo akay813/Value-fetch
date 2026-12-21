@@ -110,4 +110,12 @@ def live_dashboard():
     st.subheader("Cash Flow Schedule (XIRR Inputs)")
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
+    with st.expander("Debug Raw Dhan Data"):
+        st.write("Live LTP active:", snap["used_live_ltp"])
+        st.json({
+            "funds": snap["raw_funds"],
+            "sample_holding": snap["raw_holdings_sample"],
+            "ledger_tail": opening["raw_ledger_tail"],
+        })
+
 live_dashboard()
