@@ -432,8 +432,8 @@ def live_dashboard():
         topups=total_topups,
     )
 
-    # 2. NAV PROJECTION TABLE (1 TO 10 YEARS)
-    st.markdown('<div class="section-label">10-Year NAV Projection</div>', unsafe_allow_html=True)
+    # 2. NAV PROJECTION TABLE (1 TO 10 YEARS AT LIVE XIRR)
+    st.markdown('<div class="section-label">10-Year NAV Projection (at Live XIRR)</div>', unsafe_allow_html=True)
     if irr_val is not None and ending_val > 0:
         rate = irr_val / 100.0
         st.caption(
@@ -457,7 +457,41 @@ def live_dashboard():
     else:
         st.info("NAV projection will appear automatically once a valid annualized XIRR is calculated.")
 
-    # 3. CLEAN ACCOUNT BREAKDOWN (BOTTOM)
+    # 3. CUSTOM MONTHLY RETURN % COMPACTOR (SLIDER + 1 TO 10 YEAR TABLE)
+    st.markdown('<div class="section-label">Custom Monthly Return Projection (Years 1–10)</div>', unsafe_allow_html=True)
+    if ending_val > 0:
+        monthly_pct = st.slider(
+            "Target Monthly Return (%)",
+            min_value=0.0,
+            max_value=15.0,
+            value=2.0,
+            step=0.25,
+            format="%.2f%% / month",
+            key="custom_monthly_return_slider",
+        )
+        m_rate = monthly_pct / 100.0
+        eff_annual_pct = ((1.0 + m_rate) ** 12 - 1.0) * 100.0
+        st.caption(
+            f"Compounding **₹{ending_val:,.0f}** monthly at **{monthly_pct:.2f}% / month** "
+            f"(effective annualized rate: **{eff_annual_pct:.2f}% p.a.**) with no additional cash flows."
+        )
+        m_rows = []
+        for yr in range(1, 11):
+            months = yr * 12
+            proj_val = ending_val * ((1.0 + m_rate) ** months)
+            total_gain = proj_val - ending_val
+            mult = proj_val / ending_val
+            proj_date = end_date + timedelta(days=365 * yr)
+            m_rows.append({
+                "Year": f"Year {yr} ({months}m)",
+                "Target Date": proj_date.strftime("%b %Y"),
+                "Compounded Value (₹)": f"₹{proj_val:,.0f}",
+                "Est. Gain vs Today (₹)": f"{'+' if total_gain >= 0 else '-'}₹{abs(total_gain):,.0f}",
+                "Multiple": f"{mult:.2f}x",
+            })
+        st.dataframe(pd.DataFrame(m_rows), use_container_width=True, hide_index=True)
+
+    # 4. CLEAN ACCOUNT BREAKDOWN (BOTTOM)
     st.markdown('<div class="section-label">Account Breakdown</div>', unsafe_allow_html=True)
     b1, b2, b3, b4 = st.columns(4)
 
@@ -497,7 +531,7 @@ def live_dashboard():
         </div>
         """, unsafe_allow_html=True)
 
-    # 4. RECONCILIATION & DETAILS (BOTTOM TABS)
+    # 5. RECONCILIATION & DETAILS (BOTTOM TABS)
     st.markdown('<div class="section-label">Reconciliation & Details</div>', unsafe_allow_html=True)
 
     total_charges = 0.0
