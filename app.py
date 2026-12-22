@@ -151,7 +151,7 @@ def render_hero_rolling_numbers(
         align-items: center;
         flex-wrap: wrap;
         gap: 10px;
-        margin-bottom: 22px;
+        margin-bottom: 20px;
       }}
       .period-pill {{
         display: inline-flex;
@@ -188,31 +188,38 @@ def render_hero_rolling_numbers(
         0%, 100% {{ opacity: 1; transform: scale(1); }}
         50% {{ opacity: 0.4; transform: scale(0.85); }}
       }}
-      .grid {{
+      .grid-row-1 {{
         display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 18px;
+        margin-bottom: 16px;
+      }}
+      .grid-row-2 {{
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 18px;
       }}
-      @media (max-width: 780px) {{
-        .grid {{
-          grid-template-columns: repeat(2, minmax(0, 1fr));
-        }}
+      .kpi-primary {{
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 18px;
+        padding: 22px 24px 20px 24px;
       }}
-      .kpi {{
-        background: rgba(255, 255, 255, 0.03);
+      .kpi-primary .kpi-value {{
+        font-size: 46px;
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.05;
+        white-space: nowrap;
+      }}
+      .kpi-secondary {{
+        background: rgba(255, 255, 255, 0.025);
         border: 1px solid rgba(255, 255, 255, 0.06);
         border-radius: 16px;
-        padding: 18px 18px 16px 18px;
+        padding: 18px 22px 16px 22px;
       }}
-      .kpi-label {{
-        font-size: 11px;
-        text-transform: uppercase;
-        letter-spacing: 0.09em;
-        color: #8b949e;
-        font-weight: 600;
-        margin-bottom: 10px;
-      }}
-      .kpi-value {{
+      .kpi-secondary .kpi-value {{
         font-size: 30px;
         font-weight: 700;
         letter-spacing: -0.02em;
@@ -220,9 +227,17 @@ def render_hero_rolling_numbers(
         line-height: 1.1;
         white-space: nowrap;
       }}
+      .kpi-label {{
+        font-size: 11.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.09em;
+        color: #8b949e;
+        font-weight: 600;
+        margin-bottom: 10px;
+      }}
       .kpi-sub {{
         margin-top: 8px;
-        font-size: 12.5px;
+        font-size: 13px;
         font-weight: 600;
         font-variant-numeric: tabular-nums;
         color: #8b949e;
@@ -242,29 +257,33 @@ def render_hero_rolling_numbers(
           </div>
         </div>
 
-        <div class="grid">
-          <div class="kpi">
-            <div class="kpi-label">Total Account Value</div>
-            <div class="kpi-value" id="val-ending">₹0</div>
-            <div class="kpi-sub" style="color: {pnl_color};" id="val-pnl">{pnl_sign}₹0</div>
-          </div>
-
-          <div class="kpi">
-            <div class="kpi-label">Net Invested</div>
-            <div class="kpi-value" id="val-invested">₹0</div>
-            <div class="kpi-sub">Top-ups: ₹{topups:,.0f}</div>
-          </div>
-
-          <div class="kpi">
+        <!-- LINE 1: ONLY RETURN % AND IRR -->
+        <div class="grid-row-1">
+          <div class="kpi-primary">
             <div class="kpi-label">Absolute Return</div>
             <div class="kpi-value" style="color: {ret_color};" id="val-ret">0.00%</div>
             <div class="kpi-sub">Over {days_count} days</div>
           </div>
 
-          <div class="kpi">
+          <div class="kpi-primary">
             <div class="kpi-label">Annualized XIRR</div>
             <div class="kpi-value" style="color: {irr_color};" id="val-irr">{irr_label}</div>
             <div class="kpi-sub">Time-weighted cash flows</div>
+          </div>
+        </div>
+
+        <!-- LINE 2: TOTAL ACCOUNT VALUE AND INVESTED AMOUNT -->
+        <div class="grid-row-2">
+          <div class="kpi-secondary">
+            <div class="kpi-label">Total Account Value</div>
+            <div class="kpi-value" id="val-ending">₹0</div>
+            <div class="kpi-sub" style="color: {pnl_color};" id="val-pnl">{pnl_sign}₹0</div>
+          </div>
+
+          <div class="kpi-secondary">
+            <div class="kpi-label">Net Invested</div>
+            <div class="kpi-value" id="val-invested">₹0</div>
+            <div class="kpi-sub">Top-ups: ₹{topups:,.0f}</div>
           </div>
         </div>
       </div>
@@ -289,20 +308,20 @@ def render_hero_rolling_numbers(
           requestAnimationFrame(frame);
         }}
 
-        animateValue(document.getElementById('val-ending'), {ending_val:.2f}, 950, '₹', '', 0);
-        animateValue(document.getElementById('val-pnl'), {abs(account_pnl):.2f}, 950, '{pnl_sign}₹', '', 0);
-        animateValue(document.getElementById('val-invested'), {net_invested:.2f}, 900, '₹', '', 0);
         animateValue(document.getElementById('val-ret'), {abs(abs_ret):.2f}, 1050, '{ret_sign}', '%', 2);
-
         const irrNum = {irr_num_js};
         if (irrNum !== null) {{
           animateValue(document.getElementById('val-irr'), Math.abs(irrNum), 1100, '{irr_sign}', '%', 2);
         }}
+
+        animateValue(document.getElementById('val-ending'), {ending_val:.2f}, 950, '₹', '', 0);
+        animateValue(document.getElementById('val-pnl'), {abs(account_pnl):.2f}, 950, '{pnl_sign}₹', '', 0);
+        animateValue(document.getElementById('val-invested'), {net_invested:.2f}, 900, '₹', '', 0);
       </script>
     </body>
     </html>
     """
-    components.html(html, height=235, scrolling=False)
+    components.html(html, height=365, scrolling=False)
 
 
 # Compact horizon selector at the very top
@@ -397,7 +416,7 @@ def live_dashboard():
 
     now_ist = datetime.now(IST).strftime("%H:%M:%S IST")
 
-    # 1. HERO ROLLING NUMBERS (TOP)
+    # 1. TWO-ROW HERO ROLLING NUMBERS
     render_hero_rolling_numbers(
         ending_val=ending_val,
         net_invested=net_invested,
@@ -413,7 +432,32 @@ def live_dashboard():
         topups=total_topups,
     )
 
-    # 2. CLEAN ACCOUNT BREAKDOWN (BOTTOM)
+    # 2. NAV PROJECTION TABLE (1 TO 10 YEARS)
+    st.markdown('<div class="section-label">10-Year NAV Projection</div>', unsafe_allow_html=True)
+    if irr_val is not None and ending_val > 0:
+        rate = irr_val / 100.0
+        st.caption(
+            f"Projected compounding from current account value (**₹{ending_val:,.0f}**) "
+            f"at your current annualized XIRR (**{irr_val:+.2f}% p.a.**), assuming constant returns and no further cash flows."
+        )
+        proj_rows = []
+        for yr in range(1, 11):
+            proj_val = ending_val * ((1.0 + rate) ** yr)
+            total_gain = proj_val - ending_val
+            mult = proj_val / ending_val
+            proj_date = end_date + timedelta(days=365 * yr)
+            proj_rows.append({
+                "Year": f"Year {yr}",
+                "Target Date": proj_date.strftime("%b %Y"),
+                "Projected Value (₹)": f"₹{proj_val:,.0f}",
+                "Est. Gain vs Today (₹)": f"{'+' if total_gain >= 0 else '-'}₹{abs(total_gain):,.0f}",
+                "Multiple": f"{mult:.2f}x",
+            })
+        st.dataframe(pd.DataFrame(proj_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("NAV projection will appear automatically once a valid annualized XIRR is calculated.")
+
+    # 3. CLEAN ACCOUNT BREAKDOWN (BOTTOM)
     st.markdown('<div class="section-label">Account Breakdown</div>', unsafe_allow_html=True)
     b1, b2, b3, b4 = st.columns(4)
 
@@ -453,7 +497,7 @@ def live_dashboard():
         </div>
         """, unsafe_allow_html=True)
 
-    # 3. RECONCILIATION & DETAILS (BOTTOM TABS)
+    # 4. RECONCILIATION & DETAILS (BOTTOM TABS)
     st.markdown('<div class="section-label">Reconciliation & Details</div>', unsafe_allow_html=True)
 
     total_charges = 0.0
