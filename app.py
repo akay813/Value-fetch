@@ -1,16 +1,17 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
 from pyxirr import xirr
 from dhan_client import DhanClient
 
+IST = timezone(timedelta(hours=5, minutes=30))
 DEFAULT_START = date(2026, 12, 9)
 REFRESH_SEC = int(st.secrets.get("REFRESH_INTERVAL_SEC", "30"))
 
 st.set_page_config(page_title="Dhan Live IRR & Reconciliation Portal", layout="wide")
 st.title("Dhan Live Return, XIRR & Trade Reconciliation")
 
-today = date.today()
+today = datetime.now(IST).date()
 start_date, end_date = st.slider(
     "Select Horizon (Start Date → End Date)",
     min_value=DEFAULT_START,
@@ -34,9 +35,9 @@ client = DhanClient()
 
 
 @st.cache_data(ttl=1800)
-def fetch_reconstructed_opening(s_str: str, e_str: str):
+def fetch_reconstructed_opening(s_str: str, e_str: str, sod_limit: float):
     snap = client.get_account_snapshot()
-    ledger_info = client.get_ledger_data(s_str, e_str)
+    ledger_info = client.get_ledger_data(s_str, e_str, sod_limit=sod_limit)
     trades = client.get_trade_history(s_str, e_str)
     opening = client.reconstruct_opening_value(s_str, e_str, snap, ledger_info, trades)
     return opening, ledger_info, trades
@@ -49,7 +50,7 @@ def live_dashboard():
 
     try:
         snap = client.get_account_snapshot()
-        opening, ledger_info, trades = fetch_reconstructed_opening(s_str, e_str)
+        opening, ledger_info, trades = fetch_reconstructed_opening(s_str, e_str, snap["sod_limit"])
     except Exception as e:
         st.error(f"Error fetching data from Dhan: {e}")
         return
@@ -71,7 +72,7 @@ def live_dashboard():
         "Date": s_str,
         "Type": "Reconstructed Opening Value",
         "Cash Flow (₹)": -inception_val,
-        "Note": f"Ledger Cash ₹{opening['opening_cash']:,.0f} + Historical Holdings ₹{opening['holdings_opening_val']:,.0f}",
+        "Note": f"{opening['method_used']}: Cash ₹{opening['opening_cash']:,.0f} + Holdings ₹{opening['holdings_opening_val']:,.0f}",
     }]
 
     total_topups = 0.0
@@ -117,9 +118,10 @@ def live_dashboard():
         except Exception:
             irr_display = "N/A"
 
+    now_ist = datetime.now(IST).strftime("%H:%M:%S IST")
     st.caption(
         f"Horizon: **{start_date.strftime('%d %b %Y')} → {end_date.strftime('%d %b %Y')}** | "
-        f"Last refreshed: **{datetime.now().strftime('%H:%M:%S IST')}** | "
+        f"Last refreshed: **{now_ist}** | "
         f"Auto-refresh: **{REFRESH_SEC}s**"
     )
 
@@ -199,7 +201,11 @@ def live_dashboard():
             st.info("No trades returned by /v2/trades for this horizon.")
 
     with st.expander("Debug Raw Dhan Data"):
-        st.write("Live LTP active:", snap["used_live_ltp"], "| Historical prices fetched:", opening["priced_with_history"])
+        st.write(
+            "Opening Method:", opening["method_used"],
+            "| Live LTP active:", snap["used_live_ltp"],
+            "| Historical prices fetched:", opening["priced_with_history"],
+        )
         st.json({
             "funds": snap["raw_funds"],
             "sample_holding": snap["raw_holdings_sample"],

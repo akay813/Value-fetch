@@ -39,12 +39,17 @@ class DhanClient:
 
     def _parse_date(self, val) -> str:
         try:
-            return pd.to_datetime(str(val), dayfirst=True).strftime("%Y-%m-%d")
+            return pd.to_datetime(str(val)).strftime("%Y-%m-%d")
         except Exception:
             return str(val)[:10]
 
+    def _to_float(self, val) -> float:
+        try:
+            return float(str(val).replace(",", "").strip())
+        except Exception:
+            return 0.0
+
     def _get_live_ltps(self, holdings: list[dict]) -> dict[str, float]:
-        """Fetches live LTP for NSE_EQ/BSE_EQ holdings via /v2/marketfeed/ltp."""
         ltp_map = {}
         payload: dict[str, list[int]] = {}
         for h in holdings:
@@ -73,10 +78,6 @@ class DhanClient:
         return ltp_map
 
     def _get_historical_price(self, sec_id: str, exch_seg: str, instrument: str, target_date: str) -> float:
-        """
-        Fetches the historical daily open price on target_date (or closest prior close)
-        using POST /v2/charts/historical.
-        """
         if not sec_id:
             return 0.0
         d_target = pd.to_datetime(target_date).date()
@@ -103,7 +104,6 @@ class DhanClient:
                 ts_date = pd.to_datetime(ts, unit="s").strftime("%Y-%m-%d")
                 if ts_date == target_date and i < len(opens) and opens[i]:
                     return float(opens[i])
-            # Fallback to last available close on or before target_date
             for i in range(len(timestamps) - 1, -1, -1):
                 ts_date = pd.to_datetime(timestamps[i], unit="s").strftime("%Y-%m-%d")
                 if ts_date <= target_date and i < len(closes) and closes[i]:
@@ -122,13 +122,13 @@ class DhanClient:
         holdings_val = 0.0
         holdings_cost = 0.0
         for h in holdings:
-            qty = float(h.get("totalQty", 0))
+            qty = self._to_float(h.get("totalQty", 0))
             sec_id = str(h.get("securityId", ""))
-            avg_cost = float(h.get("avgCostPrice") or 0)
+            avg_cost = self._to_float(h.get("avgCostPrice", 0))
             price = (
                 ltp_map.get(sec_id)
-                or float(h.get("lastTradedPrice") or 0)
-                or float(h.get("closePrice") or 0)
+                or self._to_float(h.get("lastTradedPrice", 0))
+                or self._to_float(h.get("closePrice", 0))
                 or avg_cost
             )
             holdings_val += qty * price
@@ -138,8 +138,8 @@ class DhanClient:
         pos_unrealized = 0.0
         pos_rows = []
         for p in positions:
-            r_pnl = float(p.get("realizedProfit", 0) or 0)
-            u_pnl = float(p.get("unrealizedProfit", 0) or 0)
+            r_pnl = self._to_float(p.get("realizedProfit", 0))
+            u_pnl = self._to_float(p.get("unrealizedProfit", 0))
             pos_realized += r_pnl
             pos_unrealized += u_pnl
             pos_rows.append({
@@ -147,20 +147,20 @@ class DhanClient:
                 "Segment": p.get("exchangeSegment", ""),
                 "Product": p.get("productType", ""),
                 "Type": p.get("positionType", ""),
-                "Net Qty": int(p.get("netQty", 0) or 0),
-                "Buy Avg": float(p.get("buyAvg", 0) or 0),
-                "Sell Avg": float(p.get("sellAvg", 0) or 0),
+                "Net Qty": int(self._to_float(p.get("netQty", 0))),
+                "Buy Avg": self._to_float(p.get("buyAvg", 0)),
+                "Sell Avg": self._to_float(p.get("sellAvg", 0)),
                 "Realized P&L (₹)": r_pnl,
                 "Unrealized P&L (₹)": u_pnl,
                 "Total P&L (₹)": r_pnl + u_pnl,
             })
 
-        avail_bal = float(funds.get("availabelBalance", 0) or 0)
-        sod_limit = float(funds.get("sodLimit", 0) or 0)
-        utilized = float(funds.get("utilizedAmount", 0) or 0)
-        collateral = float(funds.get("collateralAmount", 0) or 0)
-        receivable = float(funds.get("receiveableAmount", 0) or 0)
-        blocked_payout = float(funds.get("blockedPayoutAmount", 0) or 0)
+        avail_bal = self._to_float(funds.get("availabelBalance", 0))
+        sod_limit = self._to_float(funds.get("sodLimit", 0))
+        utilized = self._to_float(funds.get("utilizedAmount", 0))
+        collateral = self._to_float(funds.get("collateralAmount", 0))
+        receivable = self._to_float(funds.get("receiveableAmount", 0))
+        blocked_payout = self._to_float(funds.get("blockedPayoutAmount", 0))
 
         total_cash_equity = avail_bal + utilized + blocked_payout
 
@@ -187,7 +187,6 @@ class DhanClient:
         }
 
     def get_trade_history(self, from_date: str, to_date: str, max_pages: int = 15) -> list[dict]:
-        """Pulls paginated trade history from /v2/trades/{from-date}/{to-date}/{page-number}."""
         all_trades = []
         for page in range(max_pages):
             try:
@@ -201,64 +200,84 @@ class DhanClient:
                 break
         return all_trades
 
-    def get_ledger_data(self, from_date: str, to_date: str) -> dict:
+    def get_ledger_data(self, from_date: str, to_date: str, sod_limit: float = 0.0) -> dict:
+        """
+        Bulletproof opening cash extractor:
+        1. Sorts ledger chronologically (oldest -> newest), skipping summary rows.
+        2. Method A: Uses the last non-zero `runbal` strictly before `from_date`.
+        3. Method B (Fallback): Reconstructs backward from `sod_limit` using all
+           credits/debits posted on or after `from_date`.
+        """
         ledger = self._get(
             "/ledger",
-            params={"from-date": "2026-10-01", "to-date": to_date},
+            params={"from-date": "2026-09-01", "to-date": to_date},
         ) or []
 
-        opening_cash = None
+        parsed_entries = []
+        for idx, entry in enumerate(ledger):
+            tx_date = self._parse_date(entry.get("voucherdate", ""))
+            parsed_entries.append((tx_date, -idx, entry))
+        parsed_entries.sort(key=lambda x: (x[0], x[1]))
+
+        opening_cash_runbal = None
+        net_change_from_start = 0.0
         flows = []
         payin_keys = ("PAY IN", "PAYIN", "FUND ADD", "DEPOSIT", "UPI", "NEFT", "RTGS", "IMPS", "BANK")
         payout_keys = ("PAY OUT", "PAYOUT", "WITHDRAW")
 
-        for entry in ledger:
-            tx_date = self._parse_date(entry.get("voucherdate", ""))
-            narration = str(entry.get("narration", "")).upper()
-            credit = float(entry.get("credit", 0) or 0)
-            debit = float(entry.get("debit", 0) or 0)
+        for tx_date, _, entry in parsed_entries:
+            narration = str(entry.get("narration", "")).upper().strip()
+            credit = self._to_float(entry.get("credit", 0))
+            debit = self._to_float(entry.get("debit", 0))
+            bal_raw = entry.get("runbal", entry.get("running_balance"))
 
-            bal_raw = entry.get("runbal")
-            if bal_raw is None:
-                bal_raw = entry.get("running_balance")
+            is_summary = narration in ("OPENING BALANCE", "CLOSING BALANCE")
+            if is_summary:
+                continue
 
             if tx_date < from_date:
                 if bal_raw is not None:
-                    try:
-                        opening_cash = float(str(bal_raw).replace(",", ""))
-                    except ValueError:
-                        pass
-            elif from_date <= tx_date <= to_date:
-                if credit > 0 and any(k in narration for k in payin_keys):
-                    flows.append({
-                        "date": tx_date,
-                        "amount": -credit,
-                        "type": "Top-up",
-                        "note": narration,
-                    })
-                elif debit > 0 and any(k in narration for k in payout_keys):
-                    flows.append({
-                        "date": tx_date,
-                        "amount": debit,
-                        "type": "Withdrawal",
-                        "note": narration,
-                    })
+                    val = self._to_float(bal_raw)
+                    if val != 0:
+                        opening_cash_runbal = val
+            else:
+                # Accumulate all ledger movements on/after from_date for fallback reconstruction
+                net_change_from_start += (credit - debit)
+                if tx_date <= to_date:
+                    if credit > 0 and any(k in narration for k in payin_keys):
+                        flows.append({
+                            "date": tx_date,
+                            "amount": -credit,
+                            "type": "Top-up",
+                            "note": narration,
+                        })
+                    elif debit > 0 and any(k in narration for k in payout_keys):
+                        flows.append({
+                            "date": tx_date,
+                            "amount": debit,
+                            "type": "Withdrawal",
+                            "note": narration,
+                        })
+
+        if opening_cash_runbal is not None and opening_cash_runbal != 0:
+            opening_cash = opening_cash_runbal
+            method_used = "Ledger runbal"
+        elif sod_limit > 0:
+            opening_cash = sod_limit - net_change_from_start
+            method_used = "Backward from SOD limit"
+        else:
+            opening_cash = 0.0
+            method_used = "Unavailable"
 
         return {
-            "opening_cash": opening_cash if opening_cash is not None else 0.0,
-            "opening_cash_found": opening_cash is not None,
+            "opening_cash": opening_cash,
+            "opening_cash_found": opening_cash > 0,
+            "method_used": method_used,
             "flows": flows,
-            "raw_ledger_tail": ledger[-5:],
+            "raw_ledger_tail": ledger[:5],
         }
 
     def reconstruct_opening_value(self, start_date: str, end_date: str, snap: dict, ledger_info: dict, trades: list[dict]) -> dict:
-        """
-        Reconstructs the actual account value on start_date morning with ZERO hardcoded numbers:
-        1. Starts from current holdings quantities.
-        2. Walks backward through trades between start_date and today (subtract BUY, add SELL).
-        3. Prices each security at its historical open/close on start_date via /v2/charts/historical.
-        4. Adds opening cash from /v2/ledger (prior to start_date).
-        """
         qty_map: dict[str, dict] = {}
         for h in snap["holdings_raw"]:
             sec_id = str(h.get("securityId", ""))
@@ -267,14 +286,13 @@ class DhanClient:
             exch = str(h.get("exchange", "NSE")).upper()
             seg = "BSE_EQ" if "BSE" in exch else "NSE_EQ"
             qty_map[sec_id] = {
-                "qty": float(h.get("totalQty", 0) or 0),
+                "qty": self._to_float(h.get("totalQty", 0)),
                 "segment": seg,
                 "instrument": "EQUITY",
-                "avg_cost": float(h.get("avgCostPrice", 0) or 0),
+                "avg_cost": self._to_float(h.get("avgCostPrice", 0)),
                 "symbol": h.get("tradingSymbol", sec_id),
             }
 
-        # Reverse trades executed on/after start_date for CNC/MTF delivery holdings
         for t in trades:
             prod = str(t.get("productType", "")).upper()
             if prod not in ("CNC", "MTF", ""):
@@ -282,14 +300,14 @@ class DhanClient:
             sec_id = str(t.get("securityId", ""))
             if not sec_id:
                 continue
-            t_qty = float(t.get("tradedQuantity", 0) or 0)
+            t_qty = self._to_float(t.get("tradedQuantity", 0))
             side = str(t.get("transactionType", "")).upper()
             if sec_id not in qty_map:
                 qty_map[sec_id] = {
                     "qty": 0.0,
                     "segment": t.get("exchangeSegment", "NSE_EQ"),
                     "instrument": t.get("instrumentType", "EQUITY"),
-                    "avg_cost": float(t.get("tradedPrice", 0) or 0),
+                    "avg_cost": self._to_float(t.get("tradedPrice", 0)),
                     "symbol": t.get("customSymbol", sec_id),
                 }
             if side == "BUY":
@@ -321,6 +339,7 @@ class DhanClient:
         total_opening = ledger_info["opening_cash"] + holdings_opening_val
         return {
             "opening_cash": ledger_info["opening_cash"],
+            "method_used": ledger_info.get("method_used", ""),
             "holdings_opening_val": holdings_opening_val,
             "total_opening": total_opening,
             "priced_with_history": priced_count,
