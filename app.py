@@ -545,37 +545,75 @@ def live_dashboard():
     else:
         st.info("NAV projection will appear automatically once a valid annualized XIRR is calculated.")
 
-    st.markdown('<div class="section-label">Custom Monthly Return Projection (Years 1–10)</div>', unsafe_allow_html=True)
+    # CUSTOM MONTHLY RETURN % + MONTHLY TOP-UP + ANNUAL STEP-UP %
+    st.markdown('<div class="section-label">Custom Monthly Return & Step-Up Top-Up Projection (Years 1–10)</div>', unsafe_allow_html=True)
     if ending_val > 0:
-        monthly_pct = st.slider(
-            "Target Monthly Return (%)",
-            min_value=0.0,
-            max_value=15.0,
-            value=2.0,
-            step=0.25,
-            format="%.2f%% / month",
-            key="custom_monthly_return_slider",
-        )
+        sc1, sc2, sc3 = st.columns(3)
+        with sc1:
+            monthly_pct = st.slider(
+                "Target Monthly Return (%)",
+                min_value=0.0,
+                max_value=15.0,
+                value=2.0,
+                step=0.25,
+                format="%.2f%% / mo",
+                key="custom_monthly_return_slider",
+            )
+        with sc2:
+            monthly_topup = st.number_input(
+                "Monthly Top-Up (₹, Year 1)",
+                min_value=0,
+                max_value=1000000,
+                value=0,
+                step=1000,
+                key="custom_monthly_topup_input",
+            )
+        with sc3:
+            step_up_pct = st.slider(
+                "Annual Step-Up (%)",
+                min_value=0.0,
+                max_value=50.0,
+                value=10.0,
+                step=1.0,
+                format="%.0f%% / yr",
+                key="custom_step_up_slider",
+            )
+
         m_rate = monthly_pct / 100.0
         eff_annual_pct = ((1.0 + m_rate) ** 12 - 1.0) * 100.0
         st.caption(
             f"Compounding **₹{ending_val:,.0f}** monthly at **{monthly_pct:.2f}% / month** "
-            f"(effective annualized rate: **{eff_annual_pct:.2f}% p.a.**) with no additional cash flows."
+            f"(effective annualized rate: **{eff_annual_pct:.2f}% p.a.**) with a **₹{monthly_topup:,.0f}/month** top-up "
+            f"stepping up by **{step_up_pct:.0f}%** after every year."
         )
+
         m_rows = []
+        bal = ending_val
+        cum_topups = 0.0
+        curr_topup = float(monthly_topup)
+
         for yr in range(1, 11):
-            months = yr * 12
-            proj_val = ending_val * ((1.0 + m_rate) ** months)
-            total_gain = proj_val - ending_val
-            mult = proj_val / ending_val
+            for _ in range(12):
+                bal = bal * (1.0 + m_rate) + curr_topup
+                cum_topups += curr_topup
+
+            total_invested = ending_val + cum_topups
+            total_gain = bal - total_invested
+            mult = bal / total_invested if total_invested > 0 else 0.0
             proj_date = end_date + timedelta(days=365 * yr)
+
             m_rows.append({
-                "Year": f"Year {yr} ({months}m)",
+                "Year": f"Year {yr} ({yr * 12}m)",
                 "Target Date": proj_date.strftime("%b %Y"),
-                "Compounded Value (₹)": f"₹{proj_val:,.0f}",
-                "Est. Gain vs Today (₹)": f"{'+' if total_gain >= 0 else '-'}₹{abs(total_gain):,.0f}",
+                "Monthly Top-Up (₹)": f"₹{curr_topup:,.0f}",
+                "Total Invested (₹)": f"₹{total_invested:,.0f}",
+                "Compounded Value (₹)": f"₹{bal:,.0f}",
+                "Est. Wealth Gain (₹)": f"{'+' if total_gain >= 0 else '-'}₹{abs(total_gain):,.0f}",
                 "Multiple": f"{mult:.2f}x",
             })
+
+            curr_topup = curr_topup * (1.0 + step_up_pct / 100.0)
+
         st.dataframe(pd.DataFrame(m_rows), use_container_width=True, hide_index=True)
 
     st.markdown('<div class="section-label">Account Breakdown</div>', unsafe_allow_html=True)
