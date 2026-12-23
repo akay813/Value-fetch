@@ -83,10 +83,16 @@ def fetch_reconstructed_opening(s_str: str, e_str: str, sod_limit: float):
     return opening, ledger_info, trades
 
 
-def compute_trade_wise_pnl(trades: list[dict], snap: dict) -> tuple[float, float, float, float, list[dict]]:
+def compute_trade_wise_pnl(
+    trades: list[dict],
+    snap: dict,
+    start_str: str,
+    end_str: str,
+) -> tuple[float, float, float, float, list[dict]]:
     """
     Computes FIFO trade-wise realized & unrealized P/L across CNC, MTF, INTRADAY, and MARGIN.
-    Includes trade charges directly inside Net Realized P&L so nothing is double-counted.
+    Uses full lookback trades (from 2026-09-01) so pre-Dec-9 BUY legs match SELL exits inside
+    [start_str, end_str], while summing only P&L and charges dated inside the horizon.
     """
     total_charges = 0.0
     trade_rows = []
@@ -99,11 +105,14 @@ def compute_trade_wise_pnl(trades: list[dict], snap: dict) -> tuple[float, float
     )
 
     for t in sorted_trades:
+        raw_time = str(t.get("exchangeTime", t.get("createTime", "")))
+        tx_date = raw_time[:10]
+        in_window = start_str <= tx_date <= end_str
+
         chg = sum(
             float(t.get(k, 0) or 0)
             for k in ("sebiTax", "stt", "brokerageCharges", "serviceTax", "exchangeTransactionCharges", "stampDuty")
         )
-        total_charges += chg
         qty = float(t.get("tradedQuantity", 0) or 0)
         price = float(t.get("tradedPrice", 0) or 0)
         side = str(t.get("transactionType", "")).upper()
@@ -141,21 +150,22 @@ def compute_trade_wise_pnl(trades: list[dict], snap: dict) -> tuple[float, float
             if rem > 0:
                 inv[key].append([-rem, price])
 
-        gross_realized_total += trade_gross_realized
-        trade_net_realized = trade_gross_realized - chg
-
-        trade_rows.append({
-            "Time": t.get("exchangeTime", t.get("createTime", "")),
-            "Symbol": t.get("customSymbol", sec_id),
-            "Product": f"{prod} (Funded)" if prod == "MTF" else prod,
-            "Segment": t.get("exchangeSegment", ""),
-            "Side": side,
-            "Qty": int(qty),
-            "Price (₹)": price,
-            "Gross P&L (₹)": round(trade_gross_realized, 2),
-            "Charges (₹)": round(chg, 2),
-            "Net Realized P&L (₹)": round(trade_net_realized, 2),
-        })
+        if in_window:
+            total_charges += chg
+            gross_realized_total += trade_gross_realized
+            trade_net_realized = trade_gross_realized - chg
+            trade_rows.append({
+                "Time": raw_time,
+                "Symbol": t.get("customSymbol", sec_id),
+                "Product": f"{prod} (Funded)" if prod == "MTF" else prod,
+                "Segment": t.get("exchangeSegment", ""),
+                "Side": side,
+                "Qty": int(qty),
+                "Price (₹)": price,
+                "Gross P&L (₹)": round(trade_gross_realized, 2),
+                "Charges (₹)": round(chg, 2),
+                "Net Realized P&L (₹)": round(trade_net_realized, 2),
+            })
 
     if abs(gross_realized_total) < 1e-6 and abs(snap["pos_realized"]) > 0:
         gross_realized_total = snap["pos_realized"]
@@ -419,7 +429,9 @@ def live_dashboard():
         st.error(f"Error fetching data from Dhan: {e}")
         return
 
-    gross_realized_pnl, total_charges, net_realized_pnl, unrealized_pnl, trade_rows = compute_trade_wise_pnl(trades, snap)
+    gross_realized_pnl, total_charges, net_realized_pnl, unrealized_pnl, trade_rows = compute_trade_wise_pnl(
+        trades, snap, s_str, e_str
+    )
 
     total_topups = 0.0
     total_withdrawals = 0.0
@@ -444,7 +456,7 @@ def live_dashboard():
         inception_val = ledger_opening_val
         opening_note = f"{opening['method_used']}: Cash ₹{opening['opening_cash']:,.0f} + Holdings ₹{opening['holdings_opening_val']:,.0f}"
 
-    # Current Value = Opening + Net External Flows + Net Realized P&L (after charges) + Live MTM (Holdings + Open Positions)
+    # Current Value = Opening + Net External Flows + Net Realized P&L (after charges) + Live MTM
     ending_val = inception_val + net_external_flows + net_realized_pnl + unrealized_pnl
 
     cf_dates = [start_date]
@@ -606,7 +618,6 @@ def live_dashboard():
         </div>
         """, unsafe_allow_html=True)
 
-    # RECONCILIATION SUMMARY
     st.markdown('<div class="section-label">Reconciliation Check (Opening + Net Realized + Live MTM = Current Value)</div>', unsafe_allow_html=True)
 
     raw_broker_equity = snap["holdings_val"] + snap["avail_bal"] + snap["blocked_payout"] + snap["utilized"] + snap["pos_unrealized"]

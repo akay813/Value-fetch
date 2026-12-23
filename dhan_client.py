@@ -186,11 +186,16 @@ class DhanClient:
             "raw_holdings_sample": holdings[:2],
         }
 
-    def get_trade_history(self, from_date: str, to_date: str, max_pages: int = 15) -> list[dict]:
+    def get_trade_history(self, from_date: str, to_date: str, max_pages: int = 20) -> list[dict]:
+        """
+        Fetches trades starting from 2026-09-01 (or earlier if requested) so FIFO
+        matches BUY legs opened prior to start_date when closed inside the window.
+        """
         all_trades = []
+        fetch_from = min(from_date, "2026-09-01")
         for page in range(max_pages):
             try:
-                batch = self._get(f"/trades/{from_date}/{to_date}/{page}") or []
+                batch = self._get(f"/trades/{fetch_from}/{to_date}/{page}") or []
             except Exception:
                 break
             if not batch or not isinstance(batch, list):
@@ -201,14 +206,6 @@ class DhanClient:
         return all_trades
 
     def get_ledger_data(self, from_date: str, to_date: str, sod_limit: float = 0.0) -> dict:
-        """
-        Bulletproof opening cash extractor:
-        1. Sorts ledger chronologically (oldest -> newest), skipping summary rows.
-        2. Method A: Uses the last non-zero `runbal` strictly before `from_date`.
-        3. Method B (Fallback): Reconstructs backward from `sod_limit` using all
-           credits/debits posted on or after `from_date`.
-        Also separates true external Pay-In / Pay-Out from MTF / trade settlements.
-        """
         ledger = self._get(
             "/ledger",
             params={"from-date": "2026-09-01", "to-date": to_date},
@@ -223,7 +220,6 @@ class DhanClient:
         opening_cash_runbal = None
         net_change_from_start = 0.0
         flows = []
-        # Strict external cash-flow keywords so MTF/trade entries are NOT counted as top-ups
         payin_keys = ("PAY IN", "PAYIN", "FUND ADD", "DEPOSIT", "UPI", "NEFT", "RTGS", "IMPS", "RECEIPT")
         payout_keys = ("PAY OUT", "PAYOUT", "WITHDRAW", "PAYMENT")
         trade_exclude_keys = ("TRADE", "SETTLEMENT", "MTF", "INTEREST", "CHARGES", "BROKERAGE", "STAMP", "STT", "GST")
@@ -303,6 +299,10 @@ class DhanClient:
             }
 
         for t in trades:
+            raw_time = str(t.get("exchangeTime", t.get("createTime", "")))
+            tx_date = raw_time[:10]
+            if tx_date < start_date:
+                continue
             prod = str(t.get("productType", "")).upper()
             if prod not in ("CNC", "MTF", ""):
                 continue
