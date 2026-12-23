@@ -207,6 +207,7 @@ class DhanClient:
         2. Method A: Uses the last non-zero `runbal` strictly before `from_date`.
         3. Method B (Fallback): Reconstructs backward from `sod_limit` using all
            credits/debits posted on or after `from_date`.
+        Also separates true external Pay-In / Pay-Out from MTF / trade settlements.
         """
         ledger = self._get(
             "/ledger",
@@ -222,11 +223,15 @@ class DhanClient:
         opening_cash_runbal = None
         net_change_from_start = 0.0
         flows = []
-        payin_keys = ("PAY IN", "PAYIN", "FUND ADD", "DEPOSIT", "UPI", "NEFT", "RTGS", "IMPS", "BANK")
-        payout_keys = ("PAY OUT", "PAYOUT", "WITHDRAW")
+        # Strict external cash-flow keywords so MTF/trade entries are NOT counted as top-ups
+        payin_keys = ("PAY IN", "PAYIN", "FUND ADD", "DEPOSIT", "UPI", "NEFT", "RTGS", "IMPS", "RECEIPT")
+        payout_keys = ("PAY OUT", "PAYOUT", "WITHDRAW", "PAYMENT")
+        trade_exclude_keys = ("TRADE", "SETTLEMENT", "MTF", "INTEREST", "CHARGES", "BROKERAGE", "STAMP", "STT", "GST")
 
         for tx_date, _, entry in parsed_entries:
             narration = str(entry.get("narration", "")).upper().strip()
+            vdesc = str(entry.get("voucherdesc", "")).upper().strip()
+            combined_desc = f"{narration} {vdesc}"
             credit = self._to_float(entry.get("credit", 0))
             debit = self._to_float(entry.get("debit", 0))
             bal_raw = entry.get("runbal", entry.get("running_balance"))
@@ -241,23 +246,24 @@ class DhanClient:
                     if val != 0:
                         opening_cash_runbal = val
             else:
-                # Accumulate all ledger movements on/after from_date for fallback reconstruction
                 net_change_from_start += (credit - debit)
                 if tx_date <= to_date:
-                    if credit > 0 and any(k in narration for k in payin_keys):
-                        flows.append({
-                            "date": tx_date,
-                            "amount": -credit,
-                            "type": "Top-up",
-                            "note": narration,
-                        })
-                    elif debit > 0 and any(k in narration for k in payout_keys):
-                        flows.append({
-                            "date": tx_date,
-                            "amount": debit,
-                            "type": "Withdrawal",
-                            "note": narration,
-                        })
+                    is_trade_entry = any(k in combined_desc for k in trade_exclude_keys)
+                    if not is_trade_entry:
+                        if credit > 0 and any(k in combined_desc for k in payin_keys):
+                            flows.append({
+                                "date": tx_date,
+                                "amount": -credit,
+                                "type": "Top-up",
+                                "note": narration or vdesc,
+                            })
+                        elif debit > 0 and any(k in combined_desc for k in payout_keys):
+                            flows.append({
+                                "date": tx_date,
+                                "amount": debit,
+                                "type": "Withdrawal",
+                                "note": narration or vdesc,
+                            })
 
         if opening_cash_runbal is not None and opening_cash_runbal != 0:
             opening_cash = opening_cash_runbal
@@ -285,8 +291,11 @@ class DhanClient:
                 continue
             exch = str(h.get("exchange", "NSE")).upper()
             seg = "BSE_EQ" if "BSE" in exch else "NSE_EQ"
+            total_qty = self._to_float(h.get("totalQty", 0))
+            mtf_qty = self._to_float(h.get("mtf_qty", 0)) + self._to_float(h.get("mtf_t1_qty", 0))
             qty_map[sec_id] = {
-                "qty": self._to_float(h.get("totalQty", 0)),
+                "qty": total_qty,
+                "mtf_qty": mtf_qty,
                 "segment": seg,
                 "instrument": "EQUITY",
                 "avg_cost": self._to_float(h.get("avgCostPrice", 0)),
@@ -305,6 +314,7 @@ class DhanClient:
             if sec_id not in qty_map:
                 qty_map[sec_id] = {
                     "qty": 0.0,
+                    "mtf_qty": 0.0,
                     "segment": t.get("exchangeSegment", "NSE_EQ"),
                     "instrument": t.get("instrumentType", "EQUITY"),
                     "avg_cost": self._to_float(t.get("tradedPrice", 0)),
@@ -312,8 +322,12 @@ class DhanClient:
                 }
             if side == "BUY":
                 qty_map[sec_id]["qty"] -= t_qty
+                if prod == "MTF":
+                    qty_map[sec_id]["mtf_qty"] = max(0.0, qty_map[sec_id]["mtf_qty"] - t_qty)
             elif side == "SELL":
                 qty_map[sec_id]["qty"] += t_qty
+                if prod == "MTF":
+                    qty_map[sec_id]["mtf_qty"] += t_qty
 
         holdings_opening_val = 0.0
         priced_count = 0
@@ -331,6 +345,7 @@ class DhanClient:
             details.append({
                 "Symbol": info["symbol"],
                 "Qty (Start)": int(q),
+                "MTF Qty": int(info["mtf_qty"]),
                 "Start Price (₹)": px,
                 "Source": "Historical" if hist_px > 0 else "AvgCost fallback",
                 "Value (₹)": val,

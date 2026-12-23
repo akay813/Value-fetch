@@ -93,6 +93,100 @@ def fetch_reconstructed_opening(s_str: str, e_str: str, sod_limit: float):
     return opening, ledger_info, trades
 
 
+def compute_trade_wise_pnl(trades: list[dict], snap: dict) -> tuple[float, float, float, list[dict]]:
+    """
+    Computes FIFO trade-wise realized & unrealized P/L across CNC, MTF, INTRADAY, and MARGIN.
+    Separates MTF purchases clearly and returns:
+      (total_realized_pnl, total_unrealized_pnl, total_charges, trade_rows)
+    """
+    total_charges = 0.0
+    trade_rows = []
+    # Map live prices from holdings + positions for quick lookup
+    ltp_lookup = {}
+    for h in snap.get("holdings_raw", []):
+        sid = str(h.get("securityId", ""))
+        px = float(h.get("lastTradedPrice") or h.get("closePrice") or h.get("avgCostPrice") or 0)
+        if sid and px > 0:
+            ltp_lookup[sid] = px
+
+    # FIFO inventory per (securityId, productType)
+    inv: dict[tuple[str, str], list[list[float]]] = {}
+    realized_total = 0.0
+
+    # Sort trades chronologically
+    sorted_trades = sorted(
+        trades,
+        key=lambda t: str(t.get("exchangeTime", t.get("createTime", ""))),
+    )
+
+    for t in sorted_trades:
+        chg = sum(
+            float(t.get(k, 0) or 0)
+            for k in ("sebiTax", "stt", "brokerageCharges", "serviceTax", "exchangeTransactionCharges", "stampDuty")
+        )
+        total_charges += chg
+        qty = float(t.get("tradedQuantity", 0) or 0)
+        price = float(t.get("tradedPrice", 0) or 0)
+        side = str(t.get("transactionType", "")).upper()
+        prod = str(t.get("productType", "CNC")).upper() or "CNC"
+        sec_id = str(t.get("securityId", ""))
+        key = (sec_id, prod)
+        inv.setdefault(key, [])
+
+        trade_realized = 0.0
+        rem = qty
+        if side == "BUY":
+            # Close any short lots first
+            while rem > 0 and inv[key] and inv[key][0][0] < 0:
+                lot_q, lot_px = inv[key][0]
+                matched = min(rem, abs(lot_q))
+                trade_realized += matched * (lot_px - price)
+                lot_q += matched
+                rem -= matched
+                if abs(lot_q) < 1e-6:
+                    inv[key].pop(0)
+                else:
+                    inv[key][0][0] = lot_q
+            if rem > 0:
+                inv[key].append([rem, price])
+        elif side == "SELL":
+            # Close any long lots first
+            while rem > 0 and inv[key] and inv[key][0][0] > 0:
+                lot_q, lot_px = inv[key][0]
+                matched = min(rem, lot_q)
+                trade_realized += matched * (price - lot_px)
+                lot_q -= matched
+                rem -= matched
+                if abs(lot_q) < 1e-6:
+                    inv[key].pop(0)
+                else:
+                    inv[key][0][0] = lot_q
+            if rem > 0:
+                inv[key].append([-rem, price])
+
+        realized_total += trade_realized
+
+        trade_rows.append({
+            "Time": t.get("exchangeTime", t.get("createTime", "")),
+            "Symbol": t.get("customSymbol", sec_id),
+            "Product": f"{prod} (Funded)" if prod == "MTF" else prod,
+            "Segment": t.get("exchangeSegment", ""),
+            "Side": side,
+            "Qty": int(qty),
+            "Price (₹)": price,
+            "Realized P&L (₹)": round(trade_realized, 2),
+            "Charges (₹)": round(chg, 2),
+        })
+
+    # Unrealized P&L on holdings + open positions
+    unrealized_total = snap["holdings_pnl"] + snap["pos_unrealized"]
+    # Also include today's realized positions P&L if not already in trades
+    if abs(realized_total) < 1e-6 and abs(snap["pos_realized"]) > 0:
+        realized_total = snap["pos_realized"]
+
+    return realized_total, unrealized_total, total_charges, trade_rows
+
+
 def render_hero_rolling_numbers(
     ending_val: float,
     net_invested: float,
@@ -531,48 +625,44 @@ def live_dashboard():
         </div>
         """, unsafe_allow_html=True)
 
-    # 5. RECONCILIATION & DETAILS (BOTTOM TABS)
-    st.markdown('<div class="section-label">Reconciliation & Details</div>', unsafe_allow_html=True)
+    # 5. RECONCILIATION CHECK: OPENING + NET FLOWS + REALIZED + UNREALIZED - CHARGES == CLOSING
+    st.markdown('<div class="section-label">Reconciliation Check (Opening + Trade P&L = Closing)</div>', unsafe_allow_html=True)
 
-    total_charges = 0.0
-    trade_rows = []
-    for t in trades:
-        chg = sum(
-            float(t.get(k, 0) or 0)
-            for k in ("sebiTax", "stt", "brokerageCharges", "serviceTax", "exchangeTransactionCharges", "stampDuty")
+    realized_pnl, unrealized_pnl, total_charges, trade_rows = compute_trade_wise_pnl(trades, snap)
+    expected_closing = (
+        inception_val
+        + total_topups
+        - total_withdrawals
+        + realized_pnl
+        + unrealized_pnl
+        - total_charges
+    )
+    diff = ending_val - expected_closing
+    if abs(diff) <= 500:
+        st.success(f"Reconciliation Match: Expected Closing **₹{expected_closing:,.2f}** vs Actual Live Value **₹{ending_val:,.2f}** (Difference: **₹{diff:+,.2f}**)")
+    else:
+        st.warning(
+            f"Reconciliation Gap: Expected Closing **₹{expected_closing:,.2f}** vs Actual Live Value **₹{ending_val:,.2f}** "
+            f"(Gap: **₹{diff:+,.2f}**). Gaps typically come from MTF funded value, prior-day closed F&O/MCX P&L, or ledger timing."
         )
-        total_charges += chg
-        qty = float(t.get("tradedQuantity", 0) or 0)
-        price = float(t.get("tradedPrice", 0) or 0)
-        trade_rows.append({
-            "Time": t.get("exchangeTime", t.get("createTime", "")),
-            "Symbol": t.get("customSymbol", t.get("securityId", "")),
-            "Product": t.get("productType", ""),
-            "Segment": t.get("exchangeSegment", ""),
-            "Side": t.get("transactionType", ""),
-            "Qty": int(qty),
-            "Price (₹)": price,
-            "Turnover (₹)": qty * price,
-            "Charges (₹)": chg,
-        })
-
-    combined_reported_pnl = snap["holdings_pnl"] + snap["pos_total_pnl"]
-    variance = account_pnl - combined_reported_pnl
 
     rec_df = pd.DataFrame([
-        {"Metric": "Account-Level P&L (Ending − Net Invested)", "Amount (₹)": account_pnl},
-        {"Metric": "Holdings Unrealized P&L", "Amount (₹)": snap["holdings_pnl"]},
-        {"Metric": "Open/Closed Positions P&L (Realized + Unrealized)", "Amount (₹)": snap["pos_total_pnl"]},
-        {"Metric": "Total Charges in Horizon (from Trade History)", "Amount (₹)": -total_charges},
-        {"Metric": "Variance (Account P&L − Reported Positions/Holdings)", "Amount (₹)": variance},
+        {"Component": "1. Opening Account Value", "Amount (₹)": inception_val},
+        {"Component": "2. + Net External Top-ups / (Withdrawals)", "Amount (₹)": total_topups - total_withdrawals},
+        {"Component": "3. + Trade-Wise Realized P&L (incl. MTF/F&O)", "Amount (₹)": realized_pnl},
+        {"Component": "4. + Unrealized P&L (Holdings + Open Positions)", "Amount (₹)": unrealized_pnl},
+        {"Component": "5. − Trade Charges (STT, Brokerage, Taxes)", "Amount (₹)": -total_charges},
+        {"Component": "= Expected Closing Value", "Amount (₹)": expected_closing},
+        {"Component": "Actual Live Account Value", "Amount (₹)": ending_val},
+        {"Component": "Reconciliation Variance (Actual − Expected)", "Amount (₹)": diff},
     ])
 
     tab0, tab1, tab2, tab3, tab4 = st.tabs([
-        "P&L Reconciliation",
+        "Opening ↔ Closing Check",
         "Cash Flows (XIRR)",
         "Opening Reconstruction",
         "Positions (F&O / Intraday / MTF)",
-        "Trade History",
+        "Trade History (MTF Flagged)",
     ])
     with tab0:
         st.dataframe(rec_df, use_container_width=True, hide_index=True)
