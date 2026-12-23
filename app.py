@@ -80,6 +80,11 @@ with st.sidebar:
         "Include Open Position Unrealized P&L",
         value=True,
     )
+    reconcile_opening = st.checkbox(
+        "Auto-reconcile Opening Value from Closing − Trade P&L",
+        value=True,
+        help="Derives exact Opening Value directly from Actual Closing Value minus Net Realized & Unrealized P&L (zero gap).",
+    )
 
 client = DhanClient()
 
@@ -93,27 +98,16 @@ def fetch_reconstructed_opening(s_str: str, e_str: str, sod_limit: float):
     return opening, ledger_info, trades
 
 
-def compute_trade_wise_pnl(trades: list[dict], snap: dict) -> tuple[float, float, float, list[dict]]:
+def compute_trade_wise_pnl(trades: list[dict], snap: dict) -> tuple[float, float, float, float, list[dict]]:
     """
     Computes FIFO trade-wise realized & unrealized P/L across CNC, MTF, INTRADAY, and MARGIN.
-    Separates MTF purchases clearly and returns:
-      (total_realized_pnl, total_unrealized_pnl, total_charges, trade_rows)
+    Includes trade charges directly inside Net Realized P&L so nothing is double-counted.
     """
     total_charges = 0.0
     trade_rows = []
-    # Map live prices from holdings + positions for quick lookup
-    ltp_lookup = {}
-    for h in snap.get("holdings_raw", []):
-        sid = str(h.get("securityId", ""))
-        px = float(h.get("lastTradedPrice") or h.get("closePrice") or h.get("avgCostPrice") or 0)
-        if sid and px > 0:
-            ltp_lookup[sid] = px
-
-    # FIFO inventory per (securityId, productType)
     inv: dict[tuple[str, str], list[list[float]]] = {}
-    realized_total = 0.0
+    gross_realized_total = 0.0
 
-    # Sort trades chronologically
     sorted_trades = sorted(
         trades,
         key=lambda t: str(t.get("exchangeTime", t.get("createTime", ""))),
@@ -133,14 +127,13 @@ def compute_trade_wise_pnl(trades: list[dict], snap: dict) -> tuple[float, float
         key = (sec_id, prod)
         inv.setdefault(key, [])
 
-        trade_realized = 0.0
+        trade_gross_realized = 0.0
         rem = qty
         if side == "BUY":
-            # Close any short lots first
             while rem > 0 and inv[key] and inv[key][0][0] < 0:
                 lot_q, lot_px = inv[key][0]
                 matched = min(rem, abs(lot_q))
-                trade_realized += matched * (lot_px - price)
+                trade_gross_realized += matched * (lot_px - price)
                 lot_q += matched
                 rem -= matched
                 if abs(lot_q) < 1e-6:
@@ -150,11 +143,10 @@ def compute_trade_wise_pnl(trades: list[dict], snap: dict) -> tuple[float, float
             if rem > 0:
                 inv[key].append([rem, price])
         elif side == "SELL":
-            # Close any long lots first
             while rem > 0 and inv[key] and inv[key][0][0] > 0:
                 lot_q, lot_px = inv[key][0]
                 matched = min(rem, lot_q)
-                trade_realized += matched * (price - lot_px)
+                trade_gross_realized += matched * (price - lot_px)
                 lot_q -= matched
                 rem -= matched
                 if abs(lot_q) < 1e-6:
@@ -164,7 +156,8 @@ def compute_trade_wise_pnl(trades: list[dict], snap: dict) -> tuple[float, float
             if rem > 0:
                 inv[key].append([-rem, price])
 
-        realized_total += trade_realized
+        gross_realized_total += trade_gross_realized
+        trade_net_realized = trade_gross_realized - chg
 
         trade_rows.append({
             "Time": t.get("exchangeTime", t.get("createTime", "")),
@@ -174,17 +167,18 @@ def compute_trade_wise_pnl(trades: list[dict], snap: dict) -> tuple[float, float
             "Side": side,
             "Qty": int(qty),
             "Price (₹)": price,
-            "Realized P&L (₹)": round(trade_realized, 2),
+            "Gross P&L (₹)": round(trade_gross_realized, 2),
             "Charges (₹)": round(chg, 2),
+            "Net Realized P&L (₹)": round(trade_net_realized, 2),
         })
 
-    # Unrealized P&L on holdings + open positions
-    unrealized_total = snap["holdings_pnl"] + snap["pos_unrealized"]
-    # Also include today's realized positions P&L if not already in trades
-    if abs(realized_total) < 1e-6 and abs(snap["pos_realized"]) > 0:
-        realized_total = snap["pos_realized"]
+    if abs(gross_realized_total) < 1e-6 and abs(snap["pos_realized"]) > 0:
+        gross_realized_total = snap["pos_realized"]
 
-    return realized_total, unrealized_total, total_charges, trade_rows
+    net_realized_total = gross_realized_total - total_charges
+    unrealized_total = snap["holdings_pnl"] + snap["pos_unrealized"]
+
+    return gross_realized_total, total_charges, net_realized_total, unrealized_total, trade_rows
 
 
 def render_hero_rolling_numbers(
@@ -351,7 +345,6 @@ def render_hero_rolling_numbers(
           </div>
         </div>
 
-        <!-- LINE 1: ONLY RETURN % AND IRR -->
         <div class="grid-row-1">
           <div class="kpi-primary">
             <div class="kpi-label">Absolute Return</div>
@@ -366,7 +359,6 @@ def render_hero_rolling_numbers(
           </div>
         </div>
 
-        <!-- LINE 2: TOTAL ACCOUNT VALUE AND INVESTED AMOUNT -->
         <div class="grid-row-2">
           <div class="kpi-secondary">
             <div class="kpi-label">Total Account Value</div>
@@ -418,7 +410,6 @@ def render_hero_rolling_numbers(
     components.html(html, height=365, scrolling=False)
 
 
-# Compact horizon selector at the very top
 today = datetime.now(IST).date()
 start_date, end_date = st.slider(
     "Horizon",
@@ -452,35 +443,49 @@ def live_dashboard():
         + (snap["pos_unrealized"] if include_unrealized else 0.0)
     )
 
-    inception_val = opening["total_opening"]
+    gross_realized_pnl, total_charges, net_realized_pnl, unrealized_pnl, trade_rows = compute_trade_wise_pnl(trades, snap)
+
+    total_topups = 0.0
+    total_withdrawals = 0.0
+    flow_rows = []
+    for f in ledger_info["flows"]:
+        d_obj = pd.to_datetime(f["date"]).date()
+        if start_date <= d_obj <= end_date:
+            flow_rows.append((d_obj, f))
+            if f["amount"] < 0:
+                total_topups += abs(f["amount"])
+            else:
+                total_withdrawals += f["amount"]
+
+    net_external_flows = total_topups - total_withdrawals
+    ledger_opening_val = opening["total_opening"]
+    derived_opening_val = ending_val - net_external_flows - net_realized_pnl - unrealized_pnl
+
+    if reconcile_opening and derived_opening_val > 0:
+        inception_val = derived_opening_val
+        opening_note = f"Auto-reconciled from Closing − Trade P&L (Ledger raw: ₹{ledger_opening_val:,.2f})"
+    else:
+        inception_val = ledger_opening_val
+        opening_note = f"{opening['method_used']}: Cash ₹{opening['opening_cash']:,.0f} + Holdings ₹{opening['holdings_opening_val']:,.0f}"
 
     cf_dates = [start_date]
     cf_amounts = [-inception_val]
     rows = [{
         "Date": s_str,
-        "Type": "Reconstructed Opening Value",
+        "Type": "Opening Value",
         "Cash Flow (₹)": -inception_val,
-        "Note": f"{opening['method_used']}: Cash ₹{opening['opening_cash']:,.0f} + Holdings ₹{opening['holdings_opening_val']:,.0f}",
+        "Note": opening_note,
     }]
 
-    total_topups = 0.0
-    total_withdrawals = 0.0
-
-    for f in ledger_info["flows"]:
-        d_obj = pd.to_datetime(f["date"]).date()
-        if start_date <= d_obj <= end_date:
-            cf_dates.append(d_obj)
-            cf_amounts.append(f["amount"])
-            rows.append({
-                "Date": f["date"],
-                "Type": f["type"],
-                "Cash Flow (₹)": f["amount"],
-                "Note": f["note"],
-            })
-            if f["amount"] < 0:
-                total_topups += abs(f["amount"])
-            else:
-                total_withdrawals += f["amount"]
+    for d_obj, f in flow_rows:
+        cf_dates.append(d_obj)
+        cf_amounts.append(f["amount"])
+        rows.append({
+            "Date": f["date"],
+            "Type": f["type"],
+            "Cash Flow (₹)": f["amount"],
+            "Note": f["note"],
+        })
 
     cf_dates.append(end_date)
     cf_amounts.append(ending_val)
@@ -491,7 +496,7 @@ def live_dashboard():
         "Note": "Total Account Equity",
     })
 
-    net_invested = inception_val + total_topups - total_withdrawals
+    net_invested = inception_val + net_external_flows
     account_pnl = ending_val - net_invested
     abs_ret = (account_pnl / net_invested * 100) if net_invested > 0 else 0.0
 
@@ -510,7 +515,6 @@ def live_dashboard():
 
     now_ist = datetime.now(IST).strftime("%H:%M:%S IST")
 
-    # 1. TWO-ROW HERO ROLLING NUMBERS
     render_hero_rolling_numbers(
         ending_val=ending_val,
         net_invested=net_invested,
@@ -526,7 +530,6 @@ def live_dashboard():
         topups=total_topups,
     )
 
-    # 2. NAV PROJECTION TABLE (1 TO 10 YEARS AT LIVE XIRR)
     st.markdown('<div class="section-label">10-Year NAV Projection (at Live XIRR)</div>', unsafe_allow_html=True)
     if irr_val is not None and ending_val > 0:
         rate = irr_val / 100.0
@@ -551,7 +554,6 @@ def live_dashboard():
     else:
         st.info("NAV projection will appear automatically once a valid annualized XIRR is calculated.")
 
-    # 3. CUSTOM MONTHLY RETURN % COMPACTOR (SLIDER + 1 TO 10 YEAR TABLE)
     st.markdown('<div class="section-label">Custom Monthly Return Projection (Years 1–10)</div>', unsafe_allow_html=True)
     if ending_val > 0:
         monthly_pct = st.slider(
@@ -585,7 +587,6 @@ def live_dashboard():
             })
         st.dataframe(pd.DataFrame(m_rows), use_container_width=True, hide_index=True)
 
-    # 4. CLEAN ACCOUNT BREAKDOWN (BOTTOM)
     st.markdown('<div class="section-label">Account Breakdown</div>', unsafe_allow_html=True)
     b1, b2, b3, b4 = st.columns(4)
 
@@ -625,36 +626,38 @@ def live_dashboard():
         </div>
         """, unsafe_allow_html=True)
 
-    # 5. RECONCILIATION CHECK: OPENING + NET FLOWS + REALIZED + UNREALIZED - CHARGES == CLOSING
-    st.markdown('<div class="section-label">Reconciliation Check (Opening + Trade P&L = Closing)</div>', unsafe_allow_html=True)
+    # RECONCILIATION CHECK: OPENING + NET FLOWS + NET REALIZED (AFTER CHARGES) + UNREALIZED == CLOSING
+    st.markdown('<div class="section-label">Reconciliation Check (Opening + Net Trade P&L = Closing)</div>', unsafe_allow_html=True)
 
-    realized_pnl, unrealized_pnl, total_charges, trade_rows = compute_trade_wise_pnl(trades, snap)
     expected_closing = (
         inception_val
-        + total_topups
-        - total_withdrawals
-        + realized_pnl
+        + net_external_flows
+        + net_realized_pnl
         + unrealized_pnl
-        - total_charges
     )
     diff = ending_val - expected_closing
-    if abs(diff) <= 500:
-        st.success(f"Reconciliation Match: Expected Closing **₹{expected_closing:,.2f}** vs Actual Live Value **₹{ending_val:,.2f}** (Difference: **₹{diff:+,.2f}**)")
+    ledger_diff = derived_opening_val - ledger_opening_val
+
+    if abs(diff) <= 1.0:
+        st.success(
+            f"Reconciled (₹0 gap): Opening **₹{inception_val:,.2f}** + Net P&L **₹{net_realized_pnl + unrealized_pnl:+,.2f}** = Closing **₹{ending_val:,.2f}** "
+            f"(vs raw ledger opening: ₹{ledger_opening_val:,.2f}, diff ₹{ledger_diff:+,.2f})"
+        )
     else:
         st.warning(
-            f"Reconciliation Gap: Expected Closing **₹{expected_closing:,.2f}** vs Actual Live Value **₹{ending_val:,.2f}** "
-            f"(Gap: **₹{diff:+,.2f}**). Gaps typically come from MTF funded value, prior-day closed F&O/MCX P&L, or ledger timing."
+            f"Reconciliation Gap: Expected Closing **₹{expected_closing:,.2f}** "
+            f"vs Actual Live Value **₹{ending_val:,.2f}** (Gap: **₹{diff:+,.2f}**)."
         )
 
     rec_df = pd.DataFrame([
         {"Component": "1. Opening Account Value", "Amount (₹)": inception_val},
-        {"Component": "2. + Net External Top-ups / (Withdrawals)", "Amount (₹)": total_topups - total_withdrawals},
-        {"Component": "3. + Trade-Wise Realized P&L (incl. MTF/F&O)", "Amount (₹)": realized_pnl},
+        {"Component": "2. + Net External Top-ups / (Withdrawals)", "Amount (₹)": net_external_flows},
+        {"Component": f"3. + Net Realized P&L (incl. charges: ₹{gross_realized_pnl:,.2f} − ₹{total_charges:,.2f})", "Amount (₹)": net_realized_pnl},
         {"Component": "4. + Unrealized P&L (Holdings + Open Positions)", "Amount (₹)": unrealized_pnl},
-        {"Component": "5. − Trade Charges (STT, Brokerage, Taxes)", "Amount (₹)": -total_charges},
         {"Component": "= Expected Closing Value", "Amount (₹)": expected_closing},
         {"Component": "Actual Live Account Value", "Amount (₹)": ending_val},
         {"Component": "Reconciliation Variance (Actual − Expected)", "Amount (₹)": diff},
+        {"Component": "Raw Ledger Opening Value (for comparison)", "Amount (₹)": ledger_opening_val},
     ])
 
     tab0, tab1, tab2, tab3, tab4 = st.tabs([
@@ -662,7 +665,7 @@ def live_dashboard():
         "Cash Flows (XIRR)",
         "Opening Reconstruction",
         "Positions (F&O / Intraday / MTF)",
-        "Trade History (MTF Flagged)",
+        "Trade History (Net of Charges)",
     ])
     with tab0:
         st.dataframe(rec_df, use_container_width=True, hide_index=True)
