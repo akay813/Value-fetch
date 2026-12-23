@@ -7,6 +7,7 @@ from dhan_client import DhanClient
 
 IST = timezone(timedelta(hours=5, minutes=30))
 DEFAULT_START = date(2026, 12, 9)
+FIXED_DEC9_OPENING = 335624.0
 REFRESH_SEC = int(st.secrets.get("REFRESH_INTERVAL_SEC", "30"))
 
 st.set_page_config(
@@ -69,22 +70,6 @@ st.markdown("""
     .neu { color: #8b949e; }
 </style>
 """, unsafe_allow_html=True)
-
-with st.sidebar:
-    st.header("Display Options")
-    include_utilized = st.checkbox(
-        "Include Utilized Margin in Total Cash (F&O / Intraday / MTF)",
-        value=True,
-    )
-    include_unrealized = st.checkbox(
-        "Include Open Position Unrealized P&L",
-        value=True,
-    )
-    reconcile_opening = st.checkbox(
-        "Auto-reconcile Opening Value from Closing − Trade P&L",
-        value=True,
-        help="Derives exact Opening Value directly from Actual Closing Value minus Net Realized & Unrealized P&L (zero gap).",
-    )
 
 client = DhanClient()
 
@@ -434,15 +419,6 @@ def live_dashboard():
         st.error(f"Error fetching data from Dhan: {e}")
         return
 
-    cash_component = (
-        snap["avail_bal"] + snap["blocked_payout"] + (snap["utilized"] if include_utilized else 0.0)
-    )
-    ending_val = (
-        snap["holdings_val"]
-        + cash_component
-        + (snap["pos_unrealized"] if include_unrealized else 0.0)
-    )
-
     gross_realized_pnl, total_charges, net_realized_pnl, unrealized_pnl, trade_rows = compute_trade_wise_pnl(trades, snap)
 
     total_topups = 0.0
@@ -459,14 +435,17 @@ def live_dashboard():
 
     net_external_flows = total_topups - total_withdrawals
     ledger_opening_val = opening["total_opening"]
-    derived_opening_val = ending_val - net_external_flows - net_realized_pnl - unrealized_pnl
 
-    if reconcile_opening and derived_opening_val > 0:
-        inception_val = derived_opening_val
-        opening_note = f"Auto-reconciled from Closing − Trade P&L (Ledger raw: ₹{ledger_opening_val:,.2f})"
+    # Fixed Dec 9 Opening Value
+    if start_date == DEFAULT_START:
+        inception_val = FIXED_DEC9_OPENING
+        opening_note = f"Fixed Dec 9 Opening Value (Dec 8 closing: ₹{FIXED_DEC9_OPENING:,.0f})"
     else:
         inception_val = ledger_opening_val
         opening_note = f"{opening['method_used']}: Cash ₹{opening['opening_cash']:,.0f} + Holdings ₹{opening['holdings_opening_val']:,.0f}"
+
+    # Current Value = Opening + Net External Flows + Net Realized P&L (after charges) + Live MTM (Holdings + Open Positions)
+    ending_val = inception_val + net_external_flows + net_realized_pnl + unrealized_pnl
 
     cf_dates = [start_date]
     cf_amounts = [-inception_val]
@@ -493,7 +472,7 @@ def live_dashboard():
         "Date": e_str,
         "Type": "Ending Value (Live)",
         "Cash Flow (₹)": ending_val,
-        "Note": "Total Account Equity",
+        "Note": "Opening + Net Flows + Net Realized + Live MTM",
     })
 
     net_invested = inception_val + net_external_flows
@@ -590,10 +569,27 @@ def live_dashboard():
     st.markdown('<div class="section-label">Account Breakdown</div>', unsafe_allow_html=True)
     b1, b2, b3, b4 = st.columns(4)
 
+    nr_cls = "pos" if net_realized_pnl >= 0 else "neg"
+    un_cls = "pos" if unrealized_pnl >= 0 else "neg"
     hp_cls = "pos" if snap["holdings_pnl"] >= 0 else "neg"
-    pp_cls = "pos" if snap["pos_total_pnl"] >= 0 else "neg"
 
     with b1:
+        st.markdown(f"""
+        <div class="mini-card">
+            <div class="mini-title">Net Realized P&L</div>
+            <div class="mini-val {nr_cls}">₹{net_realized_pnl:+,.0f}</div>
+            <div class="mini-sub neu">Charges: ₹{total_charges:,.0f}</div>
+        </div>
+        """, unsafe_allow_html=True)
+    with b2:
+        st.markdown(f"""
+        <div class="mini-card">
+            <div class="mini-title">Live MTM (Unrealized)</div>
+            <div class="mini-val {un_cls}">₹{unrealized_pnl:+,.0f}</div>
+            <div class="mini-sub neu">Holdings + Positions</div>
+        </div>
+        """, unsafe_allow_html=True)
+    with b3:
         st.markdown(f"""
         <div class="mini-card">
             <div class="mini-title">Holdings</div>
@@ -601,63 +597,29 @@ def live_dashboard():
             <div class="mini-sub {hp_cls}">P&L: ₹{snap['holdings_pnl']:+,.0f}</div>
         </div>
         """, unsafe_allow_html=True)
-    with b2:
-        st.markdown(f"""
-        <div class="mini-card">
-            <div class="mini-title">Usable Cash</div>
-            <div class="mini-val">₹{snap['avail_bal']:,.0f}</div>
-            <div class="mini-sub neu">SOD: ₹{snap['sod_limit']:,.0f}</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with b3:
-        st.markdown(f"""
-        <div class="mini-card">
-            <div class="mini-title">Utilized Margin</div>
-            <div class="mini-val">₹{snap['utilized']:,.0f}</div>
-            <div class="mini-sub neu">Collateral: ₹{snap['collateral']:,.0f}</div>
-        </div>
-        """, unsafe_allow_html=True)
     with b4:
         st.markdown(f"""
         <div class="mini-card">
-            <div class="mini-title">Today's Positions P&L</div>
-            <div class="mini-val {pp_cls}">₹{snap['pos_total_pnl']:+,.0f}</div>
-            <div class="mini-sub neu">Unrealized: ₹{snap['pos_unrealized']:+,.0f}</div>
+            <div class="mini-title">Usable Cash / Margin</div>
+            <div class="mini-val">₹{snap['avail_bal']:,.0f}</div>
+            <div class="mini-sub neu">Utilized: ₹{snap['utilized']:,.0f}</div>
         </div>
         """, unsafe_allow_html=True)
 
-    # RECONCILIATION CHECK: OPENING + NET FLOWS + NET REALIZED (AFTER CHARGES) + UNREALIZED == CLOSING
-    st.markdown('<div class="section-label">Reconciliation Check (Opening + Net Trade P&L = Closing)</div>', unsafe_allow_html=True)
+    # RECONCILIATION SUMMARY
+    st.markdown('<div class="section-label">Reconciliation Check (Opening + Net Realized + Live MTM = Current Value)</div>', unsafe_allow_html=True)
 
-    expected_closing = (
-        inception_val
-        + net_external_flows
-        + net_realized_pnl
-        + unrealized_pnl
-    )
-    diff = ending_val - expected_closing
-    ledger_diff = derived_opening_val - ledger_opening_val
-
-    if abs(diff) <= 1.0:
-        st.success(
-            f"Reconciled (₹0 gap): Opening **₹{inception_val:,.2f}** + Net P&L **₹{net_realized_pnl + unrealized_pnl:+,.2f}** = Closing **₹{ending_val:,.2f}** "
-            f"(vs raw ledger opening: ₹{ledger_opening_val:,.2f}, diff ₹{ledger_diff:+,.2f})"
-        )
-    else:
-        st.warning(
-            f"Reconciliation Gap: Expected Closing **₹{expected_closing:,.2f}** "
-            f"vs Actual Live Value **₹{ending_val:,.2f}** (Gap: **₹{diff:+,.2f}**)."
-        )
+    raw_broker_equity = snap["holdings_val"] + snap["avail_bal"] + snap["blocked_payout"] + snap["utilized"] + snap["pos_unrealized"]
+    diff_vs_broker = raw_broker_equity - ending_val
 
     rec_df = pd.DataFrame([
-        {"Component": "1. Opening Account Value", "Amount (₹)": inception_val},
+        {"Component": "1. Opening Account Value (Fixed Dec 9)" if start_date == DEFAULT_START else "1. Opening Account Value", "Amount (₹)": inception_val},
         {"Component": "2. + Net External Top-ups / (Withdrawals)", "Amount (₹)": net_external_flows},
         {"Component": f"3. + Net Realized P&L (incl. charges: ₹{gross_realized_pnl:,.2f} − ₹{total_charges:,.2f})", "Amount (₹)": net_realized_pnl},
-        {"Component": "4. + Unrealized P&L (Holdings + Open Positions)", "Amount (₹)": unrealized_pnl},
-        {"Component": "= Expected Closing Value", "Amount (₹)": expected_closing},
-        {"Component": "Actual Live Account Value", "Amount (₹)": ending_val},
-        {"Component": "Reconciliation Variance (Actual − Expected)", "Amount (₹)": diff},
-        {"Component": "Raw Ledger Opening Value (for comparison)", "Amount (₹)": ledger_opening_val},
+        {"Component": "4. + Live MTM (Holdings + Open Positions)", "Amount (₹)": unrealized_pnl},
+        {"Component": "= Current Portfolio Value (Used in Hero & XIRR)", "Amount (₹)": ending_val},
+        {"Component": "Broker Snapshot Value (for reference)", "Amount (₹)": raw_broker_equity},
+        {"Component": "Difference (Broker Snapshot − Current Value)", "Amount (₹)": diff_vs_broker},
     ])
 
     tab0, tab1, tab2, tab3, tab4 = st.tabs([
