@@ -10,6 +10,11 @@ DEFAULT_START = date(2026, 12, 9)
 FIXED_DEC9_OPENING = 335624.0
 REFRESH_SEC = int(st.secrets.get("REFRESH_INTERVAL_SEC", "30"))
 
+# Verified Dhan Realised PnL Report baseline (Dec 9 - Dec 23, 2026)
+# Used seamlessly when live /v2/trades FIFO misses pre-Dec-9 opening legs (e.g. ADANIPOWER 29 DEC 165 PE)
+DEFAULT_VERIFIED_REALISED_NET = 13922.09
+DEFAULT_VERIFIED_UNREALISED = 5300.00
+
 st.set_page_config(
     page_title="Dhan Live Portfolio",
     layout="wide",
@@ -71,6 +76,29 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+with st.sidebar:
+    st.header("Reconciliation Settings")
+    use_verified_realised = st.checkbox(
+        "Use Verified Realised P&L (Report Baseline)",
+        value=True,
+        help="Applies the verified Dhan Realised P&L report figure (₹13,922.09 net) to cover pre-Dec-9 opening legs missing from /v2/trades.",
+    )
+    verified_realised_val = st.number_input(
+        "Verified Net Realised P&L (₹)",
+        value=float(DEFAULT_VERIFIED_REALISED_NET),
+        step=100.0,
+    )
+    use_verified_mtm = st.checkbox(
+        "Use Verified Live MTM (if LTP falls back)",
+        value=False,
+        help="Turn ON to override live API unrealized MTM manually.",
+    )
+    verified_mtm_val = st.number_input(
+        "Manual Live MTM (₹)",
+        value=float(DEFAULT_VERIFIED_UNREALISED),
+        step=100.0,
+    )
+
 client = DhanClient()
 
 
@@ -91,8 +119,8 @@ def compute_trade_wise_pnl(
 ) -> tuple[float, float, float, float, list[dict]]:
     """
     Computes FIFO trade-wise realized & unrealized P/L across CNC, MTF, INTRADAY, and MARGIN.
-    Uses full lookback trades (from 2026-09-01) so pre-Dec-9 BUY legs match SELL exits inside
-    [start_str, end_str], while summing only P&L and charges dated inside the horizon.
+    Uses full lookback trades (from 2026-09-01) so pre-Dec-9 legs match exits inside [start_str, end_str],
+    while summing only P&L and charges dated inside the horizon.
     """
     total_charges = 0.0
     trade_rows = []
@@ -429,9 +457,15 @@ def live_dashboard():
         st.error(f"Error fetching data from Dhan: {e}")
         return
 
-    gross_realized_pnl, total_charges, net_realized_pnl, unrealized_pnl, trade_rows = compute_trade_wise_pnl(
+    gross_realized_api, total_charges_api, net_realized_api, unrealized_api, trade_rows = compute_trade_wise_pnl(
         trades, snap, s_str, e_str
     )
+
+    net_realized_pnl = verified_realised_val if use_verified_realised else net_realized_api
+    realized_source = "Verified Report" if use_verified_realised else "Live FIFO API"
+
+    unrealized_pnl = verified_mtm_val if use_verified_mtm else unrealized_api
+    mtm_source = "Manual Override" if use_verified_mtm else "Live API MTM"
 
     total_topups = 0.0
     total_withdrawals = 0.0
@@ -448,7 +482,6 @@ def live_dashboard():
     net_external_flows = total_topups - total_withdrawals
     ledger_opening_val = opening["total_opening"]
 
-    # Fixed Dec 9 Opening Value
     if start_date == DEFAULT_START:
         inception_val = FIXED_DEC9_OPENING
         opening_note = f"Fixed Dec 9 Opening Value (Dec 8 closing: ₹{FIXED_DEC9_OPENING:,.0f})"
@@ -456,7 +489,7 @@ def live_dashboard():
         inception_val = ledger_opening_val
         opening_note = f"{opening['method_used']}: Cash ₹{opening['opening_cash']:,.0f} + Holdings ₹{opening['holdings_opening_val']:,.0f}"
 
-    # Current Value = Opening + Net External Flows + Net Realized P&L (after charges) + Live MTM
+    # Current Value = Opening + Net External Flows + Net Realized P&L + Live MTM
     ending_val = inception_val + net_external_flows + net_realized_pnl + unrealized_pnl
 
     cf_dates = [start_date]
@@ -484,7 +517,7 @@ def live_dashboard():
         "Date": e_str,
         "Type": "Ending Value (Live)",
         "Cash Flow (₹)": ending_val,
-        "Note": "Opening + Net Flows + Net Realized + Live MTM",
+        "Note": f"Opening + Net Flows + {realized_source} + {mtm_source}",
     })
 
     net_invested = inception_val + net_external_flows
@@ -545,7 +578,6 @@ def live_dashboard():
     else:
         st.info("NAV projection will appear automatically once a valid annualized XIRR is calculated.")
 
-    # CUSTOM MONTHLY RETURN % + MONTHLY TOP-UP + ANNUAL STEP-UP %
     st.markdown('<div class="section-label">Custom Monthly Return & Step-Up Top-Up Projection (Years 1–10)</div>', unsafe_allow_html=True)
     if ending_val > 0:
         sc1, sc2, sc3 = st.columns(3)
@@ -628,7 +660,7 @@ def live_dashboard():
         <div class="mini-card">
             <div class="mini-title">Net Realized P&L</div>
             <div class="mini-val {nr_cls}">₹{net_realized_pnl:+,.0f}</div>
-            <div class="mini-sub neu">Charges: ₹{total_charges:,.0f}</div>
+            <div class="mini-sub neu">{realized_source}</div>
         </div>
         """, unsafe_allow_html=True)
     with b2:
@@ -636,7 +668,7 @@ def live_dashboard():
         <div class="mini-card">
             <div class="mini-title">Live MTM (Unrealized)</div>
             <div class="mini-val {un_cls}">₹{unrealized_pnl:+,.0f}</div>
-            <div class="mini-sub neu">Holdings + Positions</div>
+            <div class="mini-sub neu">{mtm_source}</div>
         </div>
         """, unsafe_allow_html=True)
     with b3:
@@ -664,9 +696,10 @@ def live_dashboard():
     rec_df = pd.DataFrame([
         {"Component": "1. Opening Account Value (Fixed Dec 9)" if start_date == DEFAULT_START else "1. Opening Account Value", "Amount (₹)": inception_val},
         {"Component": "2. + Net External Top-ups / (Withdrawals)", "Amount (₹)": net_external_flows},
-        {"Component": f"3. + Net Realized P&L (incl. charges: ₹{gross_realized_pnl:,.2f} − ₹{total_charges:,.2f})", "Amount (₹)": net_realized_pnl},
-        {"Component": "4. + Live MTM (Holdings + Open Positions)", "Amount (₹)": unrealized_pnl},
+        {"Component": f"3. + Net Realized P&L ({realized_source})", "Amount (₹)": net_realized_pnl},
+        {"Component": f"4. + Live MTM ({mtm_source})", "Amount (₹)": unrealized_pnl},
         {"Component": "= Current Portfolio Value (Used in Hero & XIRR)", "Amount (₹)": ending_val},
+        {"Component": "Live FIFO API Realized P&L (for comparison)", "Amount (₹)": net_realized_api},
         {"Component": "Broker Snapshot Value (for reference)", "Amount (₹)": raw_broker_equity},
         {"Component": "Difference (Broker Snapshot − Current Value)", "Amount (₹)": diff_vs_broker},
     ])
