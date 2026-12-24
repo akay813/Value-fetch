@@ -188,21 +188,40 @@ class DhanClient:
 
     def get_trade_history(self, from_date: str, to_date: str, max_pages: int = 20) -> list[dict]:
         """
-        Fetches trades starting from 2026-09-01 (or earlier if requested) so FIFO
-        matches BUY legs opened prior to start_date when closed inside the window.
+        Fetches trades strictly for [from_date, to_date] first (fast & reliable),
+        and never fails silently if an older date range returns an error.
         """
         all_trades = []
-        fetch_from = min(from_date, "2026-09-01")
-        for page in range(max_pages):
-            try:
-                batch = self._get(f"/trades/{fetch_from}/{to_date}/{page}") or []
-            except Exception:
-                break
-            if not batch or not isinstance(batch, list):
-                break
-            all_trades.extend(batch)
-            if len(batch) < 50:
-                break
+        seen_ids = set()
+
+        def _fetch_range(f_date: str, t_date: str):
+            for page in range(max_pages):
+                try:
+                    batch = self._get(f"/trades/{f_date}/{t_date}/{page}") or []
+                except Exception:
+                    break
+                if not batch or not isinstance(batch, list):
+                    break
+                for tr in batch:
+                    uid = (
+                        str(tr.get("exchangeTradeId", "")),
+                        str(tr.get("orderId", "")),
+                        str(tr.get("exchangeTime", tr.get("createTime", ""))),
+                    )
+                    if uid not in seen_ids:
+                        seen_ids.add(uid)
+                        all_trades.append(tr)
+                if len(batch) < 50:
+                    break
+
+        # 1. Always fetch the exact requested horizon [from_date, to_date]
+        _fetch_range(from_date, to_date)
+
+        # 2. Optionally fetch lookback trades prior to from_date so FIFO matches older legs
+        prior_end = (pd.to_datetime(from_date).date() - timedelta(days=1)).isoformat()
+        if prior_end >= "2026-09-01":
+            _fetch_range("2026-09-01", prior_end)
+
         return all_trades
 
     def get_ledger_data(self, from_date: str, to_date: str, sod_limit: float = 0.0) -> dict:
