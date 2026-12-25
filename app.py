@@ -10,11 +10,6 @@ DEFAULT_START = date(2026, 12, 9)
 FIXED_DEC9_OPENING = 335624.0
 REFRESH_SEC = int(st.secrets.get("REFRESH_INTERVAL_SEC", "30"))
 
-# Verified Dhan Realised PnL Report baseline (Dec 9 - Dec 23, 2026)
-# Used seamlessly when live /v2/trades FIFO misses pre-Dec-9 opening legs (e.g. ADANIPOWER 29 DEC 165 PE)
-DEFAULT_VERIFIED_REALISED_NET = 13922.09
-DEFAULT_VERIFIED_UNREALISED = 5300.00
-
 st.set_page_config(
     page_title="Dhan Live Portfolio",
     layout="wide",
@@ -73,31 +68,15 @@ st.markdown("""
     .pos { color: #3fb950; }
     .neg { color: #f85149; }
     .neu { color: #8b949e; }
+    .calc-box {
+        background: linear-gradient(145deg, #161b22, #0d1117);
+        border: 1px solid rgba(88, 166, 255, 0.25);
+        border-radius: 16px;
+        padding: 18px 20px;
+        margin-bottom: 16px;
+    }
 </style>
 """, unsafe_allow_html=True)
-
-with st.sidebar:
-    st.header("Reconciliation Settings")
-    use_verified_realised = st.checkbox(
-        "Use Verified Realised P&L (Report Baseline)",
-        value=True,
-        help="Applies the verified Dhan Realised P&L report figure (₹13,922.09 net) to cover pre-Dec-9 opening legs missing from /v2/trades.",
-    )
-    verified_realised_val = st.number_input(
-        "Verified Net Realised P&L (₹)",
-        value=float(DEFAULT_VERIFIED_REALISED_NET),
-        step=100.0,
-    )
-    use_verified_mtm = st.checkbox(
-        "Use Verified Live MTM (if LTP falls back)",
-        value=False,
-        help="Turn ON to override live API unrealized MTM manually.",
-    )
-    verified_mtm_val = st.number_input(
-        "Manual Live MTM (₹)",
-        value=float(DEFAULT_VERIFIED_UNREALISED),
-        step=100.0,
-    )
 
 client = DhanClient()
 
@@ -117,11 +96,6 @@ def compute_trade_wise_pnl(
     start_str: str,
     end_str: str,
 ) -> tuple[float, float, float, float, list[dict]]:
-    """
-    Computes FIFO trade-wise realized & unrealized P/L across CNC, MTF, INTRADAY, and MARGIN.
-    Uses full lookback trades (from 2026-09-01) so pre-Dec-9 legs match exits inside [start_str, end_str],
-    while summing only P&L and charges dated inside the horizon.
-    """
     total_charges = 0.0
     trade_rows = []
     inv: dict[tuple[str, str], list[list[float]]] = {}
@@ -433,6 +407,41 @@ def render_hero_rolling_numbers(
     components.html(html, height=365, scrolling=False)
 
 
+# ─── TOP-LEVEL MANUAL QUICK-ENTRY INPUTS (DIRECTLY ON THE PAGE) ──────────────
+st.markdown('<div class="section-label">Quick Manual Entry (As per Dhan App)</div>', unsafe_allow_html=True)
+q1, q2, q3, q4 = st.columns(4)
+with q1:
+    input_opening = st.number_input(
+        "Opening Value (₹)",
+        min_value=0.0,
+        value=float(FIXED_DEC9_OPENING),
+        step=500.0,
+        key="manual_opening_input",
+    )
+with q2:
+    input_realised = st.number_input(
+        "Net Realised P&L (₹)",
+        value=13922.09,
+        step=100.0,
+        help="Enter net realised P&L directly from your Dhan P&L report (after charges).",
+        key="manual_realised_input",
+    )
+with q3:
+    input_mtm = st.number_input(
+        "Live MTM / Unrealised (₹)",
+        value=5300.0,
+        step=100.0,
+        help="Enter live unrealised MTM directly from your Dhan app.",
+        key="manual_mtm_input",
+    )
+with q4:
+    use_manual = st.toggle(
+        "Use Manual Inputs for Return & IRR",
+        value=True,
+        help="When ON, the hero cards, XIRR, and 10-year projections calculate strictly from your Dhan app numbers above.",
+        key="use_manual_toggle",
+    )
+
 today = datetime.now(IST).date()
 start_date, end_date = st.slider(
     "Horizon",
@@ -450,22 +459,37 @@ def live_dashboard():
     e_str = end_date.isoformat()
     days_count = max(1, (end_date - start_date).days)
 
+    snap = None
+    opening = {"total_opening": input_opening, "opening_cash": 0.0, "holdings_opening_val": 0.0, "method_used": "Manual", "details": [], "priced_with_history": 0}
+    ledger_info = {"flows": [], "raw_ledger_tail": []}
+    trades = []
+
     try:
         snap = client.get_account_snapshot()
         opening, ledger_info, trades = fetch_reconstructed_opening(s_str, e_str, snap["sod_limit"])
     except Exception as e:
-        st.error(f"Error fetching data from Dhan: {e}")
-        return
+        if not use_manual:
+            st.error(f"Error fetching data from Dhan: {e}")
+            return
 
-    gross_realized_api, total_charges_api, net_realized_api, unrealized_api, trade_rows = compute_trade_wise_pnl(
-        trades, snap, s_str, e_str
-    )
+    if snap is not None:
+        gross_realized_api, total_charges_api, net_realized_api, unrealized_api, trade_rows = compute_trade_wise_pnl(
+            trades, snap, s_str, e_str
+        )
+    else:
+        gross_realized_api = total_charges_api = net_realized_api = unrealized_api = 0.0
+        trade_rows = []
 
-    net_realized_pnl = verified_realised_val if use_verified_realised else net_realized_api
-    realized_source = "Verified Report" if use_verified_realised else "Live FIFO API"
-
-    unrealized_pnl = verified_mtm_val if use_verified_mtm else unrealized_api
-    mtm_source = "Manual Override" if use_verified_mtm else "Live API MTM"
+    if use_manual:
+        net_realized_pnl = input_realised
+        unrealized_pnl = input_mtm
+        realized_source = "Dhan App Entry"
+        mtm_source = "Dhan App Entry"
+    else:
+        net_realized_pnl = net_realized_api
+        unrealized_pnl = unrealized_api
+        realized_source = "Live FIFO API"
+        mtm_source = "Live API MTM"
 
     total_topups = 0.0
     total_withdrawals = 0.0
@@ -480,16 +504,15 @@ def live_dashboard():
                 total_withdrawals += f["amount"]
 
     net_external_flows = total_topups - total_withdrawals
-    ledger_opening_val = opening["total_opening"]
 
-    if start_date == DEFAULT_START:
-        inception_val = FIXED_DEC9_OPENING
-        opening_note = f"Fixed Dec 9 Opening Value (Dec 8 closing: ₹{FIXED_DEC9_OPENING:,.0f})"
+    if use_manual or start_date == DEFAULT_START:
+        inception_val = input_opening
+        opening_note = f"Fixed Opening Value (₹{inception_val:,.0f})"
     else:
-        inception_val = ledger_opening_val
+        inception_val = opening["total_opening"]
         opening_note = f"{opening['method_used']}: Cash ₹{opening['opening_cash']:,.0f} + Holdings ₹{opening['holdings_opening_val']:,.0f}"
 
-    # Current Value = Opening + Net External Flows + Net Realized P&L + Live MTM
+    # Exact Current Value = Opening + Net External Flows + Net Realised P&L + Live MTM
     ending_val = inception_val + net_external_flows + net_realized_pnl + unrealized_pnl
 
     cf_dates = [start_date]
@@ -653,7 +676,11 @@ def live_dashboard():
 
     nr_cls = "pos" if net_realized_pnl >= 0 else "neg"
     un_cls = "pos" if unrealized_pnl >= 0 else "neg"
-    hp_cls = "pos" if snap["holdings_pnl"] >= 0 else "neg"
+    h_val = snap["holdings_val"] if snap else 0.0
+    h_pnl = snap["holdings_pnl"] if snap else 0.0
+    a_bal = snap["avail_bal"] if snap else 0.0
+    u_mgn = snap["utilized"] if snap else 0.0
+    hp_cls = "pos" if h_pnl >= 0 else "neg"
 
     with b1:
         st.markdown(f"""
@@ -674,74 +701,51 @@ def live_dashboard():
     with b3:
         st.markdown(f"""
         <div class="mini-card">
-            <div class="mini-title">Holdings</div>
-            <div class="mini-val">₹{snap['holdings_val']:,.0f}</div>
-            <div class="mini-sub {hp_cls}">P&L: ₹{snap['holdings_pnl']:+,.0f}</div>
+            <div class="mini-title">Holdings (API)</div>
+            <div class="mini-val">₹{h_val:,.0f}</div>
+            <div class="mini-sub {hp_cls}">P&L: ₹{h_pnl:+,.0f}</div>
         </div>
         """, unsafe_allow_html=True)
     with b4:
         st.markdown(f"""
         <div class="mini-card">
             <div class="mini-title">Usable Cash / Margin</div>
-            <div class="mini-val">₹{snap['avail_bal']:,.0f}</div>
-            <div class="mini-sub neu">Utilized: ₹{snap['utilized']:,.0f}</div>
+            <div class="mini-val">₹{a_bal:,.0f}</div>
+            <div class="mini-sub neu">Utilized: ₹{u_mgn:,.0f}</div>
         </div>
         """, unsafe_allow_html=True)
 
-    st.markdown('<div class="section-label">Reconciliation Check (Opening + Net Realized + Live MTM = Current Value)</div>', unsafe_allow_html=True)
-
-    raw_broker_equity = snap["holdings_val"] + snap["avail_bal"] + snap["blocked_payout"] + snap["utilized"] + snap["pos_unrealized"]
-    diff_vs_broker = raw_broker_equity - ending_val
-
+    st.markdown('<div class="section-label">Reconciliation Check</div>', unsafe_allow_html=True)
     rec_df = pd.DataFrame([
-        {"Component": "1. Opening Account Value (Fixed Dec 9)" if start_date == DEFAULT_START else "1. Opening Account Value", "Amount (₹)": inception_val},
+        {"Component": "1. Opening Account Value", "Amount (₹)": inception_val},
         {"Component": "2. + Net External Top-ups / (Withdrawals)", "Amount (₹)": net_external_flows},
         {"Component": f"3. + Net Realized P&L ({realized_source})", "Amount (₹)": net_realized_pnl},
         {"Component": f"4. + Live MTM ({mtm_source})", "Amount (₹)": unrealized_pnl},
-        {"Component": "= Current Portfolio Value (Used in Hero & XIRR)", "Amount (₹)": ending_val},
-        {"Component": "Live FIFO API Realized P&L (for comparison)", "Amount (₹)": net_realized_api},
-        {"Component": "Broker Snapshot Value (for reference)", "Amount (₹)": raw_broker_equity},
-        {"Component": "Difference (Broker Snapshot − Current Value)", "Amount (₹)": diff_vs_broker},
+        {"Component": "= Current Portfolio Value (Hero & XIRR)", "Amount (₹)": ending_val},
+        {"Component": "Live FIFO API Realized P&L (Reference)", "Amount (₹)": net_realized_api},
+        {"Component": "Live API MTM (Reference)", "Amount (₹)": unrealized_api},
     ])
 
-    tab0, tab1, tab2, tab3, tab4 = st.tabs([
+    tab0, tab1, tab2, tab3 = st.tabs([
         "Opening ↔ Closing Check",
         "Cash Flows (XIRR)",
-        "Opening Reconstruction",
-        "Positions (F&O / Intraday / MTF)",
-        "Trade History (Net of Charges)",
+        "Positions (API)",
+        "Trade History (API)",
     ])
     with tab0:
         st.dataframe(rec_df, use_container_width=True, hide_index=True)
     with tab1:
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
     with tab2:
-        if opening["details"]:
-            st.dataframe(pd.DataFrame(opening["details"]), use_container_width=True, hide_index=True)
-        else:
-            st.info("No delivery holdings reconstructed for start date.")
-    with tab3:
-        if snap["positions_table"]:
+        if snap and snap["positions_table"]:
             st.dataframe(pd.DataFrame(snap["positions_table"]), use_container_width=True, hide_index=True)
         else:
-            st.info("No open or intraday/F&O positions reported today.")
-    with tab4:
+            st.info("No open or intraday/F&O positions reported by API.")
+    with tab3:
         if trade_rows:
             st.dataframe(pd.DataFrame(trade_rows), use_container_width=True, hide_index=True)
         else:
             st.info("No trades returned by /v2/trades for this horizon.")
-
-    with st.expander("Debug Raw Dhan Data"):
-        st.write(
-            "Opening Method:", opening["method_used"],
-            "| Live LTP active:", snap["used_live_ltp"],
-            "| Historical prices fetched:", opening["priced_with_history"],
-        )
-        st.json({
-            "funds": snap["raw_funds"],
-            "sample_holding": snap["raw_holdings_sample"],
-            "ledger_tail": ledger_info["raw_ledger_tail"],
-        })
 
 
 live_dashboard()
